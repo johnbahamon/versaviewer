@@ -228,8 +228,10 @@ de consentimiento, el portapapeles ni la conexión real entre dos equipos.
 - Solo el monitor principal. En Windows se captura con DXGI Desktop
   Duplication (GDI como respaldo); las pantallas mayores de 1920×1200 se
   reducen antes de codificar (`--max-width/--max-height`). H.264 por software.
-- La captura es **por cambios**: con la pantalla quieta no se envían frames,
-  así que los fps del título bajan a 0. Es lo esperado.
+- La captura es **por cambios** en todos los sistemas: con la pantalla quieta
+  no se envían frames, así que los fps del título bajan a 0. Es lo esperado.
+  Justo al quedarse quieta la imagen se envían unos pocos frames más, que la
+  afinan (ADR-0012).
 - El cursor remoto no se dibuja en el vídeo; se ve el cursor del Mac.
 - Los logs `stream stats` (agente) y `receive stats` (viewer) muestran fps y
   milisegundos por etapa (captura, conversión, codificación, decodificación).

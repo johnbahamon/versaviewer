@@ -19,6 +19,7 @@
 | [0009](adr/0009-portapapeles.md) | Portapapeles compartido (texto) |
 | [0010](adr/0010-reconexion-de-sesion.md) | Reconexión automática de la sesión |
 | [0011](adr/0011-autenticacion-sin-enviar-la-contrasena.md) | La contraseña no viaja: intercambio de clave autenticado y SDP firmado |
+| [0012](adr/0012-afinado-de-imagen-quieta.md) | Afinar la imagen cuando la pantalla se queda quieta |
 
 ## Desarrollo
 

@@ -36,6 +36,7 @@ use crate::auth::{self, Party, SessionKey};
 use crate::backoff::Backoff;
 use crate::clipboard::{self, ClipboardSource};
 use crate::credentials::{self, AttemptLimiter};
+use crate::refine::Refiner;
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -950,9 +951,10 @@ impl GpuStats {
 /// CPU pipeline: a capture thread and an encode thread (this one) running in
 /// parallel, so frame N+1 is captured while frame N is being encoded.
 ///
-/// Change-driven: with DXGI nothing is encoded while the screen is static.
-/// The encoder keeps the last frame to answer keyframe requests and to
-/// re-send the final state if rate control skipped it.
+/// Change-driven: nothing new is captured while the screen is still. The
+/// encoder keeps the last frame to answer keyframe requests, to re-send the
+/// final state if rate control skipped it, and to sharpen a picture that
+/// came out coarse and then stopped changing (see [`Refiner`]).
 fn run_cpu_pipeline(
     display: Option<usize>,
     settings: EncoderSettings,
@@ -1015,19 +1017,26 @@ fn run_cpu_pipeline(
     let mut last_encode = Instant::now() - interval;
     let mut fresh = true; // `last` has not been sent yet
     let mut needs_refresh = false; // last encode was skipped by rate control
+    // The picture in `last`, or a keyframe of it, has yet to come out of the
+    // encoder for the first time.
+    let mut unsent = true;
+    let mut refiner = Refiner::default();
     let mut stats = Stats::new();
     while !stop.load(Ordering::Relaxed) {
         if let Some(rest) = interval.checked_sub(last_encode.elapsed()) {
             std::thread::sleep(rest);
         }
         let want_keyframe = keyframe.swap(false, Ordering::Relaxed);
-        match mailbox.take(Duration::from_millis(100)) {
+        // With a pass over the still picture due there is work to do now:
+        // take a new frame if one is there, but do not wait for it.
+        let wait = if refiner.wants_pass() { Duration::ZERO } else { Duration::from_millis(100) };
+        match mailbox.take(wait) {
             Some(f) => {
                 let old = std::mem::replace(&mut last, f);
                 let _ = recycle_tx.send(old.data);
                 fresh = true;
             }
-            None if !(want_keyframe || needs_refresh || fresh) => continue,
+            None if !(want_keyframe || needs_refresh || fresh || refiner.wants_pass()) => continue,
             None => {}
         }
         if !connected.load(Ordering::Relaxed) {
@@ -1058,6 +1067,7 @@ fn run_cpu_pipeline(
         if want_keyframe {
             encoder.request_keyframe();
         }
+        unsent |= fresh || want_keyframe;
         let image = vv_codec::RawImage {
             data: &last.data,
             width: last.width,
@@ -1079,6 +1089,11 @@ fn run_cpu_pipeline(
         match encoded {
             Ok(Some(encoded)) => {
                 needs_refresh = false;
+                if std::mem::take(&mut unsent) {
+                    refiner.on_new_picture();
+                } else {
+                    refiner.on_pass(Some(encoded.data.len()));
+                }
                 stats.frames += 1;
                 stats.bytes += encoded.data.len();
                 // Blocking send = backpressure. Dropping encoded frames
@@ -1087,7 +1102,12 @@ fn run_cpu_pipeline(
                     break;
                 }
             }
-            Ok(None) => needs_refresh = true,
+            Ok(None) => {
+                needs_refresh = true;
+                if !unsent {
+                    refiner.on_pass(None);
+                }
+            }
             Err(e) => tracing::warn!("encode failed: {e:#}"),
         }
         stats.maybe_log(backend, &encoder, &counters);
@@ -1136,7 +1156,10 @@ fn capture_loop(
                     capturer.recycle(dropped.data);
                 }
             }
-            Ok(None) => {}
+            // No change. A backend that waits for one has used up its
+            // timeout; one that polls returns at once, and this is what
+            // keeps it to one look per frame interval.
+            Ok(None) => last_capture = started,
             Err(e) => {
                 tracing::warn!("capture failed: {e:#}");
                 std::thread::sleep(Duration::from_millis(200));

@@ -48,13 +48,13 @@ flowchart TB
 | Crate | Responsabilidad | Fase 0 | Siguiente paso |
 |---|---|---|---|
 | `vv-protocol` | Mensajes JSON de señalización y de control (versión 2) | ✅ | Versionado/negociación de capacidades |
-| `vv-capture` | Captura de pantalla por cambios | DXGI Desktop Duplication (Windows), `xcap` (resto / respaldo) | Dirty rects, cursor, multi-monitor |
+| `vv-capture` | Captura de pantalla por cambios | DXGI Desktop Duplication (Windows), `xcap` con detección de cambios (resto / respaldo) | Dirty rects, cursor, multi-monitor |
 | `vv-codec` | Conversión I420 multihilo con reducción por área + H.264 Annex-B | OpenH264 SW, máx. 1920×1200 | Media Foundation/NVENC/QSV, VideoToolbox |
 | `vv-gpu` | Tubería GPU Windows: escalado D3D11 + H.264 por hardware (Media Foundation) | ✅ (pendiente de validar en HW real) | Decodificación HW en el viewer, cursor, multi-monitor |
 | `vv-input` | Inyección de input con teclas físicas (W3C `code`) | SendInput (Win), enigo (otros) | Multi-monitor, SAS vía servicio |
 | `vv-clipboard` | Portapapeles de texto del SO y lógica de qué se comparte (ADR-0009) | `arboard`; contador de cambios en Windows | Imágenes y archivos (transferencia al pegar) |
 | `vv-transport` | WebRTC (webrtc-rs 0.21), ICE con trickle (ADR-0008), reensamblado RTP, cliente WS con keep-alive, relay de señalización en proceso para el autotest | ✅ | Jitter buffer, BWE → bitrate |
-| `vv-engine` | Orquestación agente/viewer, OTP, rate limit, consentimiento, reconexión del agente a la señalización (ADR-0008) y de la sesión (ADR-0010), autotest (`vv-agent --self-test`: sesión completa en un solo proceso) | ✅ | FFI para Flutter |
+| `vv-engine` | Orquestación agente/viewer, OTP, rate limit, consentimiento, afinado de la imagen quieta (ADR-0012), reconexión del agente a la señalización (ADR-0008) y de la sesión (ADR-0010), autotest (`vv-agent --self-test`: sesión completa en un solo proceso) | ✅ | FFI para Flutter |
 | `services/signaling` | Presencia + broker de sesiones + relay de SDP y candidatos ICE | Node `ws` | NestJS + Redis + JWT + auditoría |
 
 ## 3. Secuencia de conexión

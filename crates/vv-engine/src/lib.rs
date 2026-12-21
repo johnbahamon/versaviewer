@@ -17,6 +17,7 @@ pub mod auth;
 mod backoff;
 pub mod clipboard;
 pub mod credentials;
+mod refine;
 pub mod selftest;
 pub mod viewer;
 

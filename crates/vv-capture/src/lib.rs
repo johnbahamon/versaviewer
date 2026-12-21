@@ -8,7 +8,9 @@
 //!   BGRA without per-pixel conversion. Falls back to GDI when unavailable
 //!   (RDP sessions, some VMs, hybrid-GPU laptops).
 //! * Everywhere: `xcap` polling (GDI on Windows, CoreGraphics on macOS,
-//!   X11/PipeWire on Linux).
+//!   X11/PipeWire on Linux). It has no change notifications, so every grab
+//!   is compared with the last one and only a different image is a frame:
+//!   the engine sees the same change-driven behaviour from both backends.
 
 #[cfg(windows)]
 pub mod dxgi;
@@ -131,6 +133,29 @@ pub fn open_capturer(index: Option<usize>) -> Result<Box<dyn ScreenCapturer>> {
     Ok(Box::new(XcapCapturer::open(index)?))
 }
 
+/// Tells whether an image differs from the one before it.
+///
+/// Byte for byte, against a kept copy: a remote desktop cannot afford to miss
+/// a small change (one typed character, a blinking caret), which sampling or
+/// a weak checksum could. Comparing stops at the first difference; a still
+/// screen costs one pass over the image, a moving one a copy of it.
+#[derive(Default)]
+struct ChangeDetector {
+    previous: Vec<u8>,
+}
+
+impl ChangeDetector {
+    /// `true` if `image` is not what was seen last (and remembers it).
+    fn changed(&mut self, image: &[u8]) -> bool {
+        if self.previous == image {
+            return false;
+        }
+        self.previous.clear();
+        self.previous.extend_from_slice(image);
+        true
+    }
+}
+
 /// Polling capturer backed by `xcap` (GDI on Windows).
 pub struct XcapCapturer {
     monitor: xcap::Monitor,
@@ -138,6 +163,7 @@ pub struct XcapCapturer {
     height: u32,
     /// First image, captured while probing the real size.
     pending: Option<Frame>,
+    detector: ChangeDetector,
 }
 
 impl XcapCapturer {
@@ -158,7 +184,9 @@ impl XcapCapturer {
             name = %info.name,
             "capturing with xcap (polling)"
         );
-        Ok(Self { width: probe.width, height: probe.height, pending: Some(probe), monitor })
+        let mut detector = ChangeDetector::default();
+        detector.changed(&probe.data);
+        Ok(Self { width: probe.width, height: probe.height, pending: Some(probe), monitor, detector })
     }
 
     fn grab(monitor: &xcap::Monitor) -> Result<Frame> {
@@ -193,6 +221,29 @@ impl ScreenCapturer for XcapCapturer {
             self.width = frame.width;
             self.height = frame.height;
         }
-        Ok(Some(frame))
+        // Same picture as last time: not a frame. The caller paces the
+        // polling, so returning at once does not spin.
+        Ok(self.detector.changed(&frame.data).then_some(frame))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_different_image_counts_as_a_change() {
+        let mut detector = ChangeDetector::default();
+        let mut image = vec![7u8; 64];
+        assert!(detector.changed(&image), "the first image is always new");
+        assert!(!detector.changed(&image));
+        assert!(!detector.changed(&image.clone()), "equal content, not the same buffer");
+
+        *image.last_mut().unwrap() ^= 1; // a single bit, at the very end
+        assert!(detector.changed(&image));
+        assert!(!detector.changed(&image));
+
+        image.truncate(32); // a different size is a different image
+        assert!(detector.changed(&image));
     }
 }
