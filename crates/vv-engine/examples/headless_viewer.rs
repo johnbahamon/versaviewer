@@ -1,6 +1,9 @@
 //! Headless viewer for smoke tests / CI: connects, counts decoded frames for
 //! a few seconds, sends a harmless mouse move, then disconnects.
 //!
+//! The mouse move does reach the agent's machine: where that is the desk
+//! someone is working at, `VV_SMOKE_NO_INPUT=1` leaves it out.
+//!
 //! cargo run -p vv-engine --example headless_viewer -- ws://127.0.0.1:8080 <ID> <PASSWORD> [secs]
 //!
 //! Silent unless `RUST_LOG` is set (e.g. `RUST_LOG=info,rtc_ice=debug`).
@@ -115,7 +118,9 @@ async fn main() -> anyhow::Result<()> {
             anyhow::bail!("timed out waiting for connection");
         }
     }
-    handle.send(ControlMessage::MouseMove { x: 0.5, y: 0.5 });
+    if std::env::var_os("VV_SMOKE_NO_INPUT").is_none() {
+        handle.send(ControlMessage::MouseMove { x: 0.5, y: 0.5 });
+    }
     tokio::time::sleep(Duration::from_millis(200)).await;
     handle.disconnect();
     tokio::time::sleep(Duration::from_millis(500)).await;

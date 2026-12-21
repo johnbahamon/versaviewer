@@ -158,6 +158,11 @@ Los logs muestran `local ICE candidate types: relay`.
 
 ## 6. Prueba de humo automática (sin ventana)
 
+Para comprobar todo en el Mac de una vez (sesión, reinicio del servidor,
+reconexión, cierre del agente...) está `scripts/local-e2e.sh`; ver
+[docs/README.md](README.md). El viewer sin ventana que usa también se puede
+lanzar a mano contra el PC:
+
 ```sh
 cargo run --release -p vv-engine --example headless_viewer -- \
   ws://192.168.1.9:8080 111222333 una-contraseña-larga 10
