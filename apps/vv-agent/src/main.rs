@@ -1,6 +1,8 @@
 //! VersaViewer agent (Phase 0 CLI): makes this machine reachable for remote
 //! assistance. Run it on the Windows PC you want to control.
 
+mod selftest;
+
 use anyhow::Result;
 use clap::Parser;
 #[cfg(not(windows))]
@@ -21,7 +23,7 @@ const DEFAULT_LOG_FILTER: &str =
 #[command(name = "vv-agent", version, about = "VersaViewer agent: share this screen for remote assistance")]
 struct Cli {
     /// Signaling server URL, e.g. ws://192.168.1.20:8080
-    #[arg(short, long, env = "VV_SERVER", required_unless_present_any = ["probe", "list_displays"])]
+    #[arg(short, long, env = "VV_SERVER", required_unless_present_any = ["probe", "list_displays", "self_test"])]
     server: Option<String>,
     /// Fixed 9-digit device ID (random if omitted).
     #[arg(long, env = "VV_DEVICE_ID")]
@@ -38,6 +40,13 @@ struct Cli {
     /// Print what video capture/encoding this machine supports, then exit.
     #[arg(long)]
     probe: bool,
+    /// Check this machine's video pipeline: runs complete sessions against
+    /// itself (no server, no second device) and writes vv-report.txt.
+    #[arg(long)]
+    self_test: bool,
+    /// Seconds of video per self-test session.
+    #[arg(long, default_value_t = 12, value_parser = clap::value_parser!(u64).range(2..=300))]
+    self_test_seconds: u64,
     #[arg(long, default_value_t = 30.0)]
     fps: f32,
     /// Video bitrate in kbit/s.
@@ -69,6 +78,19 @@ struct Cli {
     /// Do not share the clipboard (text copied during a session) with the viewer.
     #[arg(long)]
     no_clipboard: bool,
+}
+
+/// Log writer for the self-test: every line also lands in the report file.
+struct ReportLog(Arc<selftest::Report>);
+
+impl std::io::Write for ReportLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::io::Write::write(&mut selftest::Tee(&self.0), buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut selftest::Tee(&self.0))
+    }
 }
 
 struct LocalConsent;
@@ -196,13 +218,39 @@ fn print_event(event: AgentEvent, unattended: bool) {
 #[tokio::main]
 async fn main() -> Result<()> {
     vv_engine::agent::platform_init();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into()),
-        )
-        .init();
     let cli = Cli::parse();
+    let log_filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into())
+    };
+
+    if cli.self_test {
+        let report = selftest::Report::create()?;
+        // The log is part of the report: plain text, to the console and the file.
+        tracing_subscriber::fmt()
+            .with_env_filter(log_filter())
+            .with_ansi(false)
+            .with_writer({
+                let report = report.clone();
+                move || -> Box<dyn std::io::Write> {
+                    // One line at a time: buffered so a log line is not split.
+                    Box::new(std::io::LineWriter::new(ReportLog(report.clone())))
+                }
+            })
+            .init();
+        let encoder = EncoderSettings {
+            bitrate_bps: cli.bitrate * 1000,
+            max_fps: cli.fps,
+            max_width: cli.max_width,
+            max_height: cli.max_height,
+            ..Default::default()
+        };
+        let passed = selftest::run(&report, encoder, cli.display, cli.self_test_seconds).await?;
+        // Engine threads of the last session may still be winding down.
+        std::process::exit(if passed { 0 } else { 1 });
+    }
+
+    tracing_subscriber::fmt().with_env_filter(log_filter()).init();
 
     if cli.probe {
         println!("VersaViewer agent {} — video probe", env!("CARGO_PKG_VERSION"));

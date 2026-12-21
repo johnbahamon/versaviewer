@@ -63,6 +63,19 @@ jobs:
       - name: Probe video capabilities
         run: target\${{ env.TARGET }}\release\vv-agent.exe --probe
 
+      # What a user runs on their own PC: complete sessions against itself,
+      # no server and no second device. The report goes out with the smoke logs.
+      - name: Agent self-test
+        continue-on-error: true
+        run: |
+          New-Item -ItemType Directory -Force smoke-logs | Out-Null
+          Push-Location smoke-logs
+          ..\target\${{ env.TARGET }}\release\vv-agent.exe --self-test --self-test-seconds 6
+          $code = $LASTEXITCODE
+          Pop-Location
+          Write-Host "==== self-test exit code: $code"
+          exit $code
+
       - name: Smoke test (default pipeline)
         continue-on-error: true
         run: ./scripts/windows-smoke.ps1

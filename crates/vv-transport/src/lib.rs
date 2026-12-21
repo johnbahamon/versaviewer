@@ -1,6 +1,7 @@
 //! Connection Engine.
 //!
 //! * [`signaling`] — WebSocket client for the signaling server.
+//! * [`loopback`] — in-process stand-in for that server, for self-tests.
 //! * [`peer`] — WebRTC peer connection with the VersaViewer media layout:
 //!   one H.264 video track (agent -> viewer) and one reliable, ordered
 //!   `control` DataChannel (both directions).
@@ -9,10 +10,12 @@
 //! ICE (host/srflx candidates) or, when that fails, through a TURN relay.
 //! Everything on the peer connection is encrypted by DTLS-SRTP / DTLS-SCTP.
 
+pub mod loopback;
 pub mod peer;
 pub mod signaling;
 mod video;
 
+pub use loopback::LoopbackRelay;
 pub use peer::{Peer, PeerEvent, Role};
 pub use signaling::{ConnectError, SignalingClient};
 pub use webrtc::peer_connection::RTCPeerConnectionState as ConnectionState;

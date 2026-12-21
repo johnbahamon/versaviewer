@@ -178,6 +178,30 @@ Opciones para diagnosticar:
 | `--encoder software` | Escalado en GPU + OpenH264 |
 | `--no-gpu` | Todo en CPU, como en la Fase 0 |
 
+### Autotest: comprobar el vídeo de un PC con un solo comando
+
+```powershell
+.\vv-agent.exe --self-test
+```
+
+No necesita servidor, ni el Mac, ni red: el agente abre sesiones completas
+contra sí mismo (captura, codificación, WebRTC local y decodificación) y deja
+el resultado en `vv-report.txt`, en la carpeta desde la que se ejecuta. Nada
+sale del equipo y el informe no contiene imágenes de la pantalla.
+
+- Si la tubería GPU está disponible hace tres pruebas de 12 s: GPU con el
+  codificador automático (por hardware si funciona), GPU con OpenH264 y CPU.
+  Si no, solo la de CPU.
+- Mientras dura desplaza texto por la consola para que haya movimiento que
+  capturar: no minimices ni tapes esa ventana.
+- El informe incluye lo mismo que `--probe`, las líneas `video pipeline ready`
+  y `stream stats` de cada prueba y un resumen con los fps recibidos. El código
+  de salida es 0 si todas recibieron vídeo.
+
+No cubre el control (el viewer interno no envía mouse ni teclado), el diálogo
+de consentimiento, el portapapeles ni la conexión real entre dos equipos.
+`--self-test-seconds N` cambia la duración de cada prueba.
+
 ## Solución de problemas
 
 | Síntoma | Causa probable |

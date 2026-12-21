@@ -26,4 +26,5 @@ cargo test --workspace                     # Rust (incluye loopback WebRTC y rec
 cargo clippy --workspace --all-targets
 (cd services/signaling && npm test)        # señalización
 cargo xwin build --release --target x86_64-pc-windows-msvc -p vv-agent
+cargo run --release -p vv-agent -- --self-test   # sesión completa en este equipo, sin servidor
 ```

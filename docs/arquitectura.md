@@ -53,8 +53,8 @@ flowchart TB
 | `vv-gpu` | Tubería GPU Windows: escalado D3D11 + H.264 por hardware (Media Foundation) | ✅ (pendiente de validar en HW real) | Decodificación HW en el viewer, cursor, multi-monitor |
 | `vv-input` | Inyección de input con teclas físicas (W3C `code`) | SendInput (Win), enigo (otros) | Multi-monitor, SAS vía servicio |
 | `vv-clipboard` | Portapapeles de texto del SO y lógica de qué se comparte (ADR-0009) | `arboard`; contador de cambios en Windows | Imágenes y archivos (transferencia al pegar) |
-| `vv-transport` | WebRTC (webrtc-rs 0.21), ICE con trickle (ADR-0008), reensamblado RTP, cliente WS con keep-alive | ✅ | Jitter buffer, BWE → bitrate |
-| `vv-engine` | Orquestación agente/viewer, OTP, rate limit, consentimiento, reconexión del agente a la señalización (ADR-0008) y de la sesión (ADR-0010) | ✅ | FFI para Flutter |
+| `vv-transport` | WebRTC (webrtc-rs 0.21), ICE con trickle (ADR-0008), reensamblado RTP, cliente WS con keep-alive, relay de señalización en proceso para el autotest | ✅ | Jitter buffer, BWE → bitrate |
+| `vv-engine` | Orquestación agente/viewer, OTP, rate limit, consentimiento, reconexión del agente a la señalización (ADR-0008) y de la sesión (ADR-0010), autotest (`vv-agent --self-test`: sesión completa en un solo proceso) | ✅ | FFI para Flutter |
 | `services/signaling` | Presencia + broker de sesiones + relay de SDP y candidatos ICE | Node `ws` | NestJS + Redis + JWT + auditoría |
 
 ## 3. Secuencia de conexión
