@@ -14,11 +14,7 @@ async fn next(client: &mut SignalingClient) -> ServerMessage {
 }
 
 fn connect(device_id: &str) -> ClientMessage {
-    ClientMessage::Connect {
-        device_id: device_id.into(),
-        password: "secret12".into(),
-        protocol: PROTOCOL_VERSION,
-    }
+    ClientMessage::Connect { device_id: device_id.into(), hello: "aa".into(), protocol: PROTOCOL_VERSION }
 }
 
 #[tokio::test]
@@ -33,19 +29,26 @@ async fn relays_a_session_between_agent_and_viewer() {
 
     let mut viewer = SignalingClient::connect(&relay.url).await.unwrap();
     viewer.send(connect("123456789")).unwrap();
-    let ServerMessage::ConnectRequest { session_id, password } = next(&mut agent).await else {
+    let ServerMessage::ConnectRequest { session_id, hello } = next(&mut agent).await else {
         panic!("expected a connect request");
     };
-    assert_eq!(password, "secret12");
-
-    agent.send(ClientMessage::Accept { session_id: session_id.clone() }).unwrap();
-    assert_eq!(next(&mut viewer).await, ServerMessage::Accepted { session_id: session_id.clone() });
-
+    assert_eq!(hello, "aa");
     let id = || session_id.clone();
-    viewer.send(ClientMessage::Sdp { session_id: id(), sdp: "offer".into() }).unwrap();
-    assert_eq!(next(&mut agent).await, ServerMessage::Sdp { session_id: id(), sdp: "offer".into() });
-    agent.send(ClientMessage::Sdp { session_id: id(), sdp: "answer".into() }).unwrap();
-    assert_eq!(next(&mut viewer).await, ServerMessage::Sdp { session_id: id(), sdp: "answer".into() });
+
+    // The key exchange and the proofs are relayed untouched, like the SDP.
+    agent.send(ClientMessage::Challenge { session_id: id(), challenge: "bb".into() }).unwrap();
+    assert_eq!(next(&mut viewer).await, ServerMessage::Challenge { session_id: id(), challenge: "bb".into() });
+    viewer.send(ClientMessage::Proof { session_id: id(), proof: "cc".into() }).unwrap();
+    assert_eq!(next(&mut agent).await, ServerMessage::Proof { session_id: id(), proof: "cc".into() });
+    agent.send(ClientMessage::Accept { session_id: id(), proof: "dd".into() }).unwrap();
+    assert_eq!(next(&mut viewer).await, ServerMessage::Accepted { session_id: id(), proof: "dd".into() });
+
+    let sdp = |sdp: &str| ClientMessage::Sdp { session_id: id(), sdp: sdp.into(), mac: "ee".into() };
+    let relayed = |sdp: &str| ServerMessage::Sdp { session_id: id(), sdp: sdp.into(), mac: "ee".into() };
+    viewer.send(sdp("offer")).unwrap();
+    assert_eq!(next(&mut agent).await, relayed("offer"));
+    agent.send(sdp("answer")).unwrap();
+    assert_eq!(next(&mut viewer).await, relayed("answer"));
     agent.send(ClientMessage::Candidate { session_id: id(), candidate: "c".into() }).unwrap();
     assert_eq!(
         next(&mut viewer).await,

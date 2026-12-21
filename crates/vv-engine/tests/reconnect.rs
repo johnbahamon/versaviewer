@@ -1,93 +1,20 @@
 //! The agent keeps itself registered with the signaling server: it waits for
 //! a server that is not up yet and comes back, under the same identity, when
-//! the connection drops or the registration is refused.
-//!
-//! The "server" here is a bare WebSocket listener scripted by each test.
+//! the connection drops or the registration is refused. And it leaves in an
+//! orderly way when it is closed on purpose.
 
-use futures_util::{SinkExt, StreamExt};
+mod common;
+
+use common::*;
 use std::sync::Arc;
-use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
-use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
-use vv_engine::agent::{
-    AgentConfig, AgentEvent, ConsentPolicy, ConsentPrompt, ConsentRequest, VideoOptions, run_agent,
-    run_agent_until,
-};
-use vv_engine::{EncoderSettings, TransportConfig};
+use tokio::net::TcpListener;
+use vv_engine::agent::{AgentEvent, run_agent, run_agent_until};
 use vv_protocol::signal::{ClientMessage, ServerMessage};
-
-const DEVICE_ID: &str = "123456789";
-const STEP: Duration = Duration::from_secs(10);
-
-struct NeverAsked;
-
-impl ConsentPrompt for NeverAsked {
-    fn ask(&self, _request: &ConsentRequest) -> bool {
-        false
-    }
-}
-
-fn config(url: String) -> AgentConfig {
-    AgentConfig {
-        signaling_url: url,
-        device_id: Some(DEVICE_ID.into()),
-        transport: TransportConfig { ice_servers: vec![], ..Default::default() },
-        encoder: EncoderSettings::default(),
-        display: None,
-        consent: ConsentPolicy::Unattended { password: "a-long-password".into() },
-        video: VideoOptions::default(),
-        clipboard: None,
-    }
-}
-
-fn spawn_agent(url: String) -> mpsc::UnboundedReceiver<AgentEvent> {
-    let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(run_agent(config(url), Arc::new(NeverAsked), move |e| {
-        let _ = tx.send(e);
-    }));
-    rx
-}
-
-type Socket = WebSocketStream<TcpStream>;
-
-/// Accepts the agent's next connection and returns the device ID it registers.
-async fn accept_registration(listener: &TcpListener) -> (Socket, String) {
-    let step = async {
-        let (tcp, _) = listener.accept().await.unwrap();
-        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
-        loop {
-            if let Message::Text(text) = ws.next().await.expect("agent hung up").unwrap() {
-                match vv_protocol::decode::<ClientMessage>(&text).unwrap() {
-                    ClientMessage::Register { device_id, protocol } => {
-                        assert_eq!(protocol, vv_protocol::PROTOCOL_VERSION);
-                        return (ws, device_id);
-                    }
-                    other => panic!("expected a registration, got {other:?}"),
-                }
-            }
-        }
-    };
-    tokio::time::timeout(STEP, step).await.expect("the agent did not connect")
-}
-
-async fn reply(ws: &mut Socket, msg: ServerMessage) {
-    ws.send(Message::text(vv_protocol::encode(&msg).unwrap())).await.unwrap();
-}
-
-fn registered() -> ServerMessage {
-    ServerMessage::Registered { device_id: DEVICE_ID.into() }
-}
-
-async fn next_event(events: &mut mpsc::UnboundedReceiver<AgentEvent>) -> AgentEvent {
-    tokio::time::timeout(STEP, events.recv()).await.expect("no agent event").expect("agent stopped")
-}
 
 #[tokio::test]
 async fn reconnects_with_the_same_identity_after_losing_the_server() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut events = spawn_agent(format!("ws://{}", listener.local_addr().unwrap()));
+    let (listener, url) = listen().await;
+    let mut events = spawn_agent(url);
 
     let (mut first, id) = accept_registration(&listener).await;
     assert_eq!(id, DEVICE_ID);
@@ -145,27 +72,9 @@ async fn an_unusable_url_is_an_error_instead_of_an_endless_retry() {
     assert!(result.is_err());
 }
 
-/// Next message the agent sends, as the scripted server sees it. `None` once
-/// the agent has closed the connection.
-async fn next_from_agent(ws: &mut Socket) -> Option<ClientMessage> {
-    let step = async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    return Some(vv_protocol::decode::<ClientMessage>(&text).unwrap());
-                }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
-                Some(Ok(_)) => {} // keep-alive pings
-            }
-        }
-    };
-    tokio::time::timeout(STEP, step).await.expect("nothing from the agent")
-}
-
 #[tokio::test]
 async fn closing_the_agent_ends_what_it_had_started_and_disconnects() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (listener, url) = listen().await;
     let (close, closed) = tokio::sync::oneshot::channel::<()>();
     let agent = tokio::spawn(run_agent_until(config(url), Arc::new(NeverAsked), |_| {}, async {
         let _ = closed.await;
@@ -174,24 +83,16 @@ async fn closing_the_agent_ends_what_it_had_started_and_disconnects() {
     let (mut server, _) = accept_registration(&listener).await;
     reply(&mut server, registered()).await;
     // A viewer with the right password: unattended, so accepted at once.
-    reply(
-        &mut server,
-        ServerMessage::ConnectRequest { session_id: "s1".into(), password: "a-long-password".into() },
-    )
-    .await;
-    assert_eq!(
-        next_from_agent(&mut server).await,
-        Some(ClientMessage::Accept { session_id: "s1".into() })
-    );
+    authenticate(&mut server, "s1").await;
 
     // Closed before the viewer's offer arrives: the session is called off...
     close.send(()).unwrap();
     assert_eq!(
-        next_from_agent(&mut server).await,
+        next_message(&mut server).await,
         Some(ClientMessage::Hangup { session_id: "s1".into() })
     );
     // ...the agent leaves the server, and its run ends without an error.
-    assert_eq!(next_from_agent(&mut server).await, None);
+    assert_eq!(next_message(&mut server).await, None);
     let result = tokio::time::timeout(STEP, agent).await.expect("the agent kept running");
     assert!(result.unwrap().is_ok());
 }

@@ -18,11 +18,12 @@
 | [0008](adr/0008-ice-y-reconexion.md) | Candidatos ICE con espera acotada + trickle; reconexión del agente |
 | [0009](adr/0009-portapapeles.md) | Portapapeles compartido (texto) |
 | [0010](adr/0010-reconexion-de-sesion.md) | Reconexión automática de la sesión |
+| [0011](adr/0011-autenticacion-sin-enviar-la-contrasena.md) | La contraseña no viaja: intercambio de clave autenticado y SDP firmado |
 
 ## Desarrollo
 
 ```sh
-cargo test --workspace                     # Rust (incluye loopback WebRTC y reconexión del agente)
+cargo test --workspace                     # Rust (incluye loopback WebRTC, reconexión y suplantación)
 cargo clippy --workspace --all-targets
 (cd services/signaling && npm test)        # señalización
 cargo xwin build --release --target x86_64-pc-windows-msvc -p vv-agent
@@ -40,6 +41,7 @@ terminal desde la que se lanza).
 | Escenario | Comprueba |
 |---|---|
 | `session` | Una sesión normal entrega vídeo |
+| `wrong-password` | El agente rechaza una contraseña incorrecta; la correcta sigue funcionando (ADR-0011) |
 | `stun-unreachable` | Un STUN que no responde no retrasa la conexión (ADR-0008) |
 | `signaling-restart` | El agente se vuelve a registrar tras reiniciar el servidor; una sesión en curso lo sobrevive |
 | `reconnect-crash` | El viewer vuelve solo cuando el agente muere y arranca de nuevo (ADR-0010) |
@@ -50,7 +52,7 @@ terminal desde la que se lanza).
 | `reconnect-freeze` (lento) | El viewer detecta un agente que deja de responder y vuelve |
 | `clipboard` (opcional) | El texto se comparte en los dos sentidos, sin eco y sin filtrar lo copiado antes |
 
-Sin argumentos ejecuta todos menos `clipboard` (unos 3,5 min); `--quick` omite
+Sin argumentos ejecuta todos menos `clipboard` (unos 4 min); `--quick` omite
 los lentos (algo más de 1 min). `clipboard` usa el portapapeles real del equipo
 y restaura lo que había como texto plano, por eso hay que pedirlo con
 `--clipboard` o por su nombre. No se inyecta mouse ni teclado y solo se detienen

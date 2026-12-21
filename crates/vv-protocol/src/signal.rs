@@ -1,28 +1,34 @@
 //! Signaling messages (agent/viewer <-> signaling server).
 //!
-//! Flow (trickle ICE since protocol version 2):
+//! Flow (protocol version 3):
 //!
 //! ```text
 //! agent  -> server : Register { device_id }
-//! viewer -> server : Connect { device_id, password }
-//! server -> agent  : ConnectRequest { session_id, password }
-//! agent            : validates password + asks local user for consent
-//! agent  -> server : Accept { session_id } | Reject { session_id, reason }
-//! server -> viewer : Accepted { session_id } | Rejected { .. }
-//! viewer -> server : Sdp { session_id, sdp }          (offer, relayed to agent)
-//! agent  -> server : Sdp { session_id, sdp }          (answer, relayed to viewer)
-//! any    -> server : Candidate { session_id, candidate }  (relayed as gathered)
+//! viewer -> server : Connect { device_id, hello }
+//! server -> agent  : ConnectRequest { session_id, hello }
+//! agent  -> server : Challenge { session_id, challenge }   (relayed to viewer)
+//! viewer -> server : Proof { session_id, proof }           (relayed to agent)
+//! agent            : checks the proof, then asks the local user for consent
+//! agent  -> server : Accept { session_id, proof } | Reject { session_id, reason }
+//! server -> viewer : Accepted { session_id, proof } | Rejected { .. }
+//! viewer -> server : Sdp { session_id, sdp, mac }          (offer, relayed to agent)
+//! agent  -> server : Sdp { session_id, sdp, mac }          (answer, relayed to viewer)
+//! any    -> server : Candidate { session_id, candidate }   (relayed as gathered)
 //! any    -> server : Hangup { session_id }
 //! ```
 //!
-//! Offer and answer are sent as soon as they exist, without waiting for ICE
-//! gathering; each side then trickles its candidates. A sender always emits
-//! its `Sdp` before its first `Candidate`, and the server preserves order.
+//! The password never appears. `hello` and `challenge` are the two messages
+//! of a password-authenticated key exchange; `proof` shows each side that
+//! the other came out with the same key, i.e. knows the password; `mac`
+//! signs each SDP with that key. The server relays all of it and can read
+//! none of it (see `vv_engine::auth`). The agent only answers a `Proof`:
+//! a viewer that has not proved the password gets no SDP from it, so learns
+//! nothing about the agent's network.
 //!
-//! The one-time password is generated and checked **by the agent**; the
-//! server relays it but never stores it. This is a Phase 0 simplification:
-//! Phase 2 replaces it with authenticated users + temporary credentials
-//! issued by the session service.
+//! Offer and answer are sent as soon as they exist, without waiting for all
+//! of ICE gathering; each side then trickles the remaining candidates. A
+//! sender always emits its `Sdp` before its first `Candidate`, and the server
+//! preserves order.
 
 use serde::{Deserialize, Serialize};
 
@@ -41,14 +47,20 @@ pub mod rejection {
 pub enum ClientMessage {
     /// Agent announces itself as reachable under `device_id`.
     Register { device_id: String, protocol: u32 },
-    /// Viewer asks to open a session with `device_id`.
-    Connect { device_id: String, password: String, protocol: u32 },
-    /// Agent accepts a pending session.
-    Accept { session_id: String },
+    /// Viewer asks to open a session with `device_id`. `hello` opens the
+    /// password-authenticated key exchange.
+    Connect { device_id: String, hello: String, protocol: u32 },
+    /// Agent's half of the key exchange.
+    Challenge { session_id: String, challenge: String },
+    /// Viewer's proof that it knows the password.
+    Proof { session_id: String, proof: String },
+    /// Agent accepts a pending session, with its own proof.
+    Accept { session_id: String, proof: String },
     /// Agent rejects a pending session.
     Reject { session_id: String, reason: String },
-    /// SDP offer/answer, relayed to the other side of the session.
-    Sdp { session_id: String, sdp: String },
+    /// SDP offer/answer, signed with the session key (`mac`), relayed to the
+    /// other side of the session.
+    Sdp { session_id: String, sdp: String, mac: String },
     /// One local ICE candidate (JSON `RTCIceCandidateInit`), relayed to the
     /// other side of the session.
     Candidate { session_id: String, candidate: String },
@@ -63,13 +75,17 @@ pub enum ServerMessage {
     /// Agent registration confirmed.
     Registered { device_id: String },
     /// A viewer wants to connect to this agent.
-    ConnectRequest { session_id: String, password: String },
-    /// Viewer: the agent accepted, proceed with the SDP offer.
-    Accepted { session_id: String },
+    ConnectRequest { session_id: String, hello: String },
+    /// Viewer: the agent's half of the key exchange.
+    Challenge { session_id: String, challenge: String },
+    /// Agent: the viewer's proof that it knows the password.
+    Proof { session_id: String, proof: String },
+    /// Viewer: the agent accepted (and proved itself), proceed with the SDP offer.
+    Accepted { session_id: String, proof: String },
     /// Viewer: the agent (or server) rejected the session.
     Rejected { session_id: Option<String>, reason: String },
     /// SDP relayed from the other peer.
-    Sdp { session_id: String, sdp: String },
+    Sdp { session_id: String, sdp: String, mac: String },
     /// ICE candidate relayed from the other peer.
     Candidate { session_id: String, candidate: String },
     /// The other side ended the session (or disconnected).
@@ -86,13 +102,13 @@ mod tests {
     fn client_message_uses_snake_case_tag() {
         let msg = ClientMessage::Connect {
             device_id: "123456789".into(),
-            password: "abc123".into(),
-            protocol: 2,
+            hello: "41ab".into(),
+            protocol: 3,
         };
         let json = crate::encode(&msg).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"connect","device_id":"123456789","password":"abc123","protocol":2}"#
+            r#"{"type":"connect","device_id":"123456789","hello":"41ab","protocol":3}"#
         );
         assert_eq!(crate::decode::<ClientMessage>(&json).unwrap(), msg);
     }

@@ -4,6 +4,8 @@
 //!   explicit consent, screen streaming and input injection.
 //! * [`viewer`] — the controlling side: connection, decoding and input
 //!   forwarding. A UI plugs in through a callback + an input channel.
+//! * [`auth`] — the password proof between the two, which the signaling
+//!   server relays but cannot read.
 //! * [`clipboard`] — text clipboard sharing between the two.
 //! * [`selftest`] — both sides in one process, to check a machine's video
 //!   pipeline without a second device.
@@ -11,6 +13,7 @@
 //! Apps (CLI today, Flutter later via FFI) must contain no session logic.
 
 pub mod agent;
+pub mod auth;
 mod backoff;
 pub mod clipboard;
 pub mod credentials;

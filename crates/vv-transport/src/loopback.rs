@@ -85,7 +85,7 @@ async fn connection(tcp: TcpStream, state: Arc<Mutex<State>>) {
                 state.agent = Some((device_id.clone(), outbox.clone()));
                 let _ = outbox.send(ServerMessage::Registered { device_id });
             }
-            ClientMessage::Connect { device_id, password, .. } => {
+            ClientMessage::Connect { device_id, hello, .. } => {
                 let agent = state.agent.as_ref().filter(|(id, _)| *id == device_id).map(|(_, a)| a.clone());
                 match agent {
                     Some(agent) => {
@@ -94,7 +94,7 @@ async fn connection(tcp: TcpStream, state: Arc<Mutex<State>>) {
                         let session_id = format!("loopback-{}", state.sessions_started);
                         state.session = Some(session_id.clone());
                         state.viewer = Some(outbox.clone());
-                        let _ = agent.send(ServerMessage::ConnectRequest { session_id, password });
+                        let _ = agent.send(ServerMessage::ConnectRequest { session_id, hello });
                     }
                     None => {
                         let _ = outbox.send(ServerMessage::Rejected {
@@ -104,15 +104,21 @@ async fn connection(tcp: TcpStream, state: Arc<Mutex<State>>) {
                     }
                 }
             }
-            ClientMessage::Accept { session_id } => {
-                state.to_other(role, ServerMessage::Accepted { session_id });
+            ClientMessage::Challenge { session_id, challenge } => {
+                state.to_other(role, ServerMessage::Challenge { session_id, challenge });
+            }
+            ClientMessage::Proof { session_id, proof } => {
+                state.to_other(role, ServerMessage::Proof { session_id, proof });
+            }
+            ClientMessage::Accept { session_id, proof } => {
+                state.to_other(role, ServerMessage::Accepted { session_id, proof });
             }
             ClientMessage::Reject { session_id, reason } => {
                 state.session = None;
                 state.to_other(role, ServerMessage::Rejected { session_id: Some(session_id), reason });
             }
-            ClientMessage::Sdp { session_id, sdp } => {
-                state.to_other(role, ServerMessage::Sdp { session_id, sdp });
+            ClientMessage::Sdp { session_id, sdp, mac } => {
+                state.to_other(role, ServerMessage::Sdp { session_id, sdp, mac });
             }
             ClientMessage::Candidate { session_id, candidate } => {
                 state.to_other(role, ServerMessage::Candidate { session_id, candidate });

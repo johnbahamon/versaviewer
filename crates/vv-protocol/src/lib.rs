@@ -18,7 +18,9 @@ pub mod signal;
 ///
 /// * 1 — Phase 0: complete SDP (non-trickle ICE).
 /// * 2 — trickle ICE: `candidate` signaling messages.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// * 3 — the password no longer travels: key exchange (`hello`, `challenge`,
+///   `proof`) and signed SDP.
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Label of the reliable, ordered DataChannel used for control/input messages.
 pub const CONTROL_CHANNEL_LABEL: &str = "control";

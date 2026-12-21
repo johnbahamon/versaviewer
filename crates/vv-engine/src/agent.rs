@@ -1,10 +1,16 @@
 //! Agent (controlled side) session engine.
 //!
-//! Security model (Phase 0):
+//! Security model:
 //! * The agent generates its own device ID and a one-time password (OTP)
-//!   from the OS CSPRNG. The signaling server relays but never stores it.
-//! * Password checks are constant-time and rate limited with exponential
-//!   lockout (brute-force protection).
+//!   from the OS CSPRNG.
+//! * The password never leaves either machine: viewer and agent prove it to
+//!   each other with a password-authenticated key exchange that the
+//!   signaling server relays but cannot read ([`crate::auth`]). The agent
+//!   sends no SDP, so reveals nothing about its network, until that proof is
+//!   in; and it only takes an SDP offer signed with the resulting key, so
+//!   nobody can sit between the two.
+//! * Failed proofs are rate limited with exponential lockout (brute-force
+//!   protection): the exchange allows one password guess per attempt.
 //! * [`ConsentPolicy::Prompt`] (default) asks the local user to accept every
 //!   session; the OTP rotates after each session.
 //! * [`ConsentPolicy::Unattended`] skips the prompt but requires a
@@ -26,6 +32,7 @@
 //! the same device ID and password. A session that is already running is not
 //! interrupted by that: it only needs signaling to start.
 
+use crate::auth::{self, Party, SessionKey};
 use crate::backoff::Backoff;
 use crate::clipboard::{self, ClipboardSource};
 use crate::credentials::{self, AttemptLimiter};
@@ -38,11 +45,16 @@ use tokio::sync::{mpsc, watch};
 use vv_codec::{EncodedFrame, EncoderSettings, H264Encoder};
 use vv_protocol::PROTOCOL_VERSION;
 use vv_protocol::control::ControlMessage;
-use vv_protocol::signal::{ClientMessage, ServerMessage};
+use vv_protocol::signal::{ClientMessage, ServerMessage, rejection};
 use vv_transport::{ConnectionState, Peer, PeerEvent, Role, SignalingClient, TransportConfig};
 
 /// How long the server may take to confirm a registration.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a viewer has to prove the password after the agent's half of
+/// the key exchange. It is one message away: longer means it has gone.
+const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a viewer has to send its offer once accepted.
+const OFFER_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long closing the agent waits for a session to end cleanly.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long a goodbye waits for the viewer to hang up in response.
@@ -114,10 +126,13 @@ enum Stop {
 
 enum Phase {
     Idle,
-    /// Waiting for the local user's decision.
-    AwaitingConsent { session_id: String },
-    /// Accepted; waiting for the viewer's SDP offer.
-    AwaitingOffer { session_id: String },
+    /// Our half of the key exchange is out; the viewer has until `deadline`
+    /// to prove that it knows the password.
+    AwaitingProof { session_id: String, key: SessionKey, deadline: tokio::time::Instant },
+    /// Password proved; waiting for the local user's decision.
+    AwaitingConsent { session_id: String, key: SessionKey },
+    /// Accepted; the viewer's signed SDP offer is due by `deadline`.
+    AwaitingOffer { session_id: String, key: SessionKey, deadline: tokio::time::Instant },
     Active {
         session_id: String,
         stop: watch::Sender<Stop>,
@@ -130,9 +145,20 @@ impl Phase {
     fn session_id(&self) -> Option<&str> {
         match self {
             Phase::Idle => None,
-            Phase::AwaitingConsent { session_id }
-            | Phase::AwaitingOffer { session_id }
+            Phase::AwaitingProof { session_id, .. }
+            | Phase::AwaitingConsent { session_id, .. }
+            | Phase::AwaitingOffer { session_id, .. }
             | Phase::Active { session_id, .. } => Some(session_id),
+        }
+    }
+
+    /// When the step that only the viewer can take is overdue.
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Phase::AwaitingProof { deadline, .. } | Phase::AwaitingOffer { deadline, .. } => {
+                Some(*deadline)
+            }
+            _ => None,
         }
     }
 }
@@ -222,6 +248,7 @@ pub async fn run_agent_until(
             Link::Registering { deadline, .. } => Some(*deadline),
             _ => None,
         };
+        let step_deadline = phase.deadline();
         // Set by the branches below when the connection has to be given up.
         let mut lost: Option<String> = None;
 
@@ -248,6 +275,22 @@ pub async fn run_agent_until(
             {
                 lost = Some("the server did not confirm the registration".into());
             }
+            _ = tokio::time::sleep_until(step_deadline.unwrap_or(next_attempt)),
+                if step_deadline.is_some() =>
+            {
+                // The viewer went quiet half-way through setting the session
+                // up: free the agent for the next request.
+                match std::mem::replace(&mut phase, Phase::Idle) {
+                    Phase::AwaitingProof { session_id, .. } => link.send(ClientMessage::Reject {
+                        session_id,
+                        reason: "timeout".into(),
+                    }),
+                    Phase::AwaitingOffer { session_id, .. } => {
+                        link.send(ClientMessage::Hangup { session_id });
+                    }
+                    other => phase = other,
+                }
+            }
             msg = link.recv() => {
                 let Some(msg) = msg else {
                     let lost = Some("signaling connection lost".to_owned());
@@ -263,53 +306,98 @@ pub async fn run_agent_until(
                         backoff.reset();
                         on_event(AgentEvent::Ready { device_id, password: password.clone() });
                     }
-                    ServerMessage::ConnectRequest { session_id, password: offered } => {
-                        let now = Instant::now();
+                    ServerMessage::ConnectRequest { session_id, hello } => {
                         let reject = |reason: &str| ClientMessage::Reject {
                             session_id: session_id.clone(),
                             reason: reason.to_owned(),
                         };
                         if !matches!(phase, Phase::Idle) {
-                            link.send(reject(vv_protocol::signal::rejection::BUSY));
-                        } else if let Some(wait) = limiter.locked(now) {
+                            link.send(reject(rejection::BUSY));
+                        } else if let Some(wait) = limiter.locked(Instant::now()) {
                             link.send(reject(&format!(
                                 "too many failed attempts, retry in {}s", wait.as_secs() + 1
                             )));
-                        } else if !credentials::constant_time_eq(&offered, &password) {
-                            limiter.record_failure(now);
-                            tracing::warn!(%session_id, "connection attempt with wrong password");
-                            on_event(AgentEvent::Rejected { reason: "wrong password".into() });
-                            link.send(reject("invalid credentials"));
                         } else {
-                            limiter.record_success();
-                            match &config.consent {
-                                ConsentPolicy::Unattended { .. } => {
-                                    link.send(ClientMessage::Accept { session_id: session_id.clone() });
-                                    phase = Phase::AwaitingOffer { session_id };
-                                }
-                                ConsentPolicy::Prompt => {
-                                    let prompt = prompt.clone();
-                                    let tx = consent_tx.clone();
-                                    let request = ConsentRequest {
+                            // Answering gives nothing away: not the password,
+                            // and nothing about this machine's network (the
+                            // SDP only follows a valid proof).
+                            match auth::respond(&password, &device_id, &hello) {
+                                Ok((key, challenge)) => {
+                                    link.send(ClientMessage::Challenge {
                                         session_id: session_id.clone(),
-                                        shares_clipboard: config.clipboard.is_some(),
-                                    };
-                                    tokio::task::spawn_blocking(move || {
-                                        let accepted = prompt.ask(&request);
-                                        let _ = tx.send((request.session_id, accepted));
+                                        challenge,
                                     });
-                                    phase = Phase::AwaitingConsent { session_id };
+                                    let deadline = tokio::time::Instant::now() + PROOF_TIMEOUT;
+                                    phase = Phase::AwaitingProof { session_id, key, deadline };
+                                }
+                                Err(e) => {
+                                    tracing::debug!("malformed connection request: {e:#}");
+                                    link.send(reject("invalid request"));
                                 }
                             }
                         }
                     }
-                    ServerMessage::Sdp { session_id, sdp } => {
-                        let Phase::AwaitingOffer { session_id: expected } = &phase else {
-                            tracing::warn!("unexpected SDP ignored");
-                            continue;
+                    ServerMessage::Proof { session_id, proof } => {
+                        let key = match &phase {
+                            Phase::AwaitingProof { session_id: expected, key, .. }
+                                if *expected == session_id => key.clone(),
+                            _ => {
+                                tracing::debug!("unexpected proof ignored");
+                                continue;
+                            }
                         };
-                        if *expected != session_id {
-                            tracing::warn!("SDP for unknown session ignored");
+                        if !key.verify_proof(Party::Viewer, &session_id, &proof) {
+                            limiter.record_failure(Instant::now());
+                            tracing::warn!(%session_id, "connection attempt with wrong password");
+                            on_event(AgentEvent::Rejected { reason: "wrong password".into() });
+                            link.send(ClientMessage::Reject {
+                                session_id,
+                                reason: "invalid credentials".into(),
+                            });
+                            phase = Phase::Idle;
+                            continue;
+                        }
+                        limiter.record_success();
+                        match &config.consent {
+                            ConsentPolicy::Unattended { .. } => {
+                                link.send(ClientMessage::Accept {
+                                    proof: key.proof(Party::Agent, &session_id),
+                                    session_id: session_id.clone(),
+                                });
+                                let deadline = tokio::time::Instant::now() + OFFER_TIMEOUT;
+                                phase = Phase::AwaitingOffer { session_id, key, deadline };
+                            }
+                            ConsentPolicy::Prompt => {
+                                let prompt = prompt.clone();
+                                let tx = consent_tx.clone();
+                                let request = ConsentRequest {
+                                    session_id: session_id.clone(),
+                                    shares_clipboard: config.clipboard.is_some(),
+                                };
+                                tokio::task::spawn_blocking(move || {
+                                    let accepted = prompt.ask(&request);
+                                    let _ = tx.send((request.session_id, accepted));
+                                });
+                                phase = Phase::AwaitingConsent { session_id, key };
+                            }
+                        }
+                    }
+                    ServerMessage::Sdp { session_id, sdp, mac } => {
+                        let key = match &phase {
+                            Phase::AwaitingOffer { session_id: expected, key, .. }
+                                if *expected == session_id => key.clone(),
+                            _ => {
+                                tracing::warn!("unexpected SDP ignored");
+                                continue;
+                            }
+                        };
+                        // The offer names the viewer's DTLS certificate. One
+                        // that is not signed with the session key could be
+                        // someone in between naming their own.
+                        if !key.verify_sdp(Party::Viewer, &session_id, &sdp, &mac) {
+                            tracing::warn!(%session_id, "SDP offer not signed with the session key: refused");
+                            link.send(ClientMessage::Hangup { session_id });
+                            phase = Phase::Idle;
                             continue;
                         }
                         let (stop_tx, stop_rx) = watch::channel(Stop::No);
@@ -319,7 +407,7 @@ pub async fn run_agent_until(
                         let cfg = config.clone();
                         let id = session_id.clone();
                         tokio::spawn(async move {
-                            let run = run_session(&cfg, &id, &sdp, &outbound, stop_rx, candidates_rx);
+                            let run = run_session(&cfg, &id, &sdp, &key, &outbound, stop_rx, candidates_rx);
                             let reason = match run.await {
                                 Ok(reason) => reason,
                                 Err(e) => format!("error: {e:#}"),
@@ -353,12 +441,17 @@ pub async fn run_agent_until(
             }
             Some(msg) = outbound_rx.recv() => link.send(msg),
             Some((session_id, accepted)) = consent_rx.recv() => {
-                if !matches!(&phase, Phase::AwaitingConsent { session_id: s } if *s == session_id) {
-                    continue; // viewer gave up (or the connection dropped) meanwhile
-                }
+                let key = match &phase {
+                    Phase::AwaitingConsent { session_id: s, key } if *s == session_id => key.clone(),
+                    _ => continue, // viewer gave up (or the connection dropped) meanwhile
+                };
                 if accepted {
-                    link.send(ClientMessage::Accept { session_id: session_id.clone() });
-                    phase = Phase::AwaitingOffer { session_id };
+                    link.send(ClientMessage::Accept {
+                        proof: key.proof(Party::Agent, &session_id),
+                        session_id: session_id.clone(),
+                    });
+                    let deadline = tokio::time::Instant::now() + OFFER_TIMEOUT;
+                    phase = Phase::AwaitingOffer { session_id, key, deadline };
                 } else {
                     link.send(ClientMessage::Reject {
                         session_id,
@@ -384,11 +477,13 @@ pub async fn run_agent_until(
     // being left to find out from a dead connection.
     match std::mem::replace(&mut phase, Phase::Idle) {
         Phase::Idle => {}
-        Phase::AwaitingConsent { session_id } => link.send(ClientMessage::Reject {
-            session_id,
-            reason: "the remote device is closing".into(),
-        }),
-        Phase::AwaitingOffer { session_id } => link.send(ClientMessage::Hangup { session_id }),
+        Phase::AwaitingProof { session_id, .. } | Phase::AwaitingConsent { session_id, .. } => {
+            link.send(ClientMessage::Reject {
+                session_id,
+                reason: "the remote device is closing".into(),
+            });
+        }
+        Phase::AwaitingOffer { session_id, .. } => link.send(ClientMessage::Hangup { session_id }),
         Phase::Active { stop, .. } => {
             let _ = stop.send(Stop::Local);
             match tokio::time::timeout(SHUTDOWN_TIMEOUT, ended_rx.recv()).await {
@@ -438,14 +533,24 @@ async fn run_session(
     config: &AgentConfig,
     session_id: &str,
     offer: &str,
+    key: &SessionKey,
     signaling: &mpsc::UnboundedSender<ClientMessage>,
     stop: watch::Receiver<Stop>,
     remote_candidates: mpsc::UnboundedReceiver<String>,
 ) -> Result<String> {
     let (mut peer, events) = Peer::new(Role::Agent, &config.transport).await?;
-    let result =
-        drive_session(config, session_id, offer, signaling, &mut peer, events, stop, remote_candidates)
-            .await;
+    let result = drive_session(
+        config,
+        session_id,
+        offer,
+        key,
+        signaling,
+        &mut peer,
+        events,
+        stop,
+        remote_candidates,
+    )
+    .await;
     peer.close().await;
     result
 }
@@ -455,6 +560,7 @@ async fn drive_session(
     config: &AgentConfig,
     session_id: &str,
     offer: &str,
+    key: &SessionKey,
     signaling: &mpsc::UnboundedSender<ClientMessage>,
     peer: &mut Peer,
     mut events: mpsc::UnboundedReceiver<PeerEvent>,
@@ -464,7 +570,13 @@ async fn drive_session(
     // Answer first, start capturing after: the ICE/DTLS handshake then runs
     // while the video pipeline initialises instead of waiting behind it.
     let answer = peer.answer_offer(offer).await?;
-    let _ = signaling.send(ClientMessage::Sdp { session_id: session_id.to_owned(), sdp: answer });
+    // Signed: the answer names this agent's DTLS certificate, and the viewer
+    // only trusts it coming from whoever proved the password.
+    let _ = signaling.send(ClientMessage::Sdp {
+        mac: key.sign_sdp(Party::Agent, session_id, &answer),
+        session_id: session_id.to_owned(),
+        sdp: answer,
+    });
 
     let (input_tx, input_thread) = spawn_input(config.display)?;
 

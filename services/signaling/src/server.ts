@@ -1,8 +1,11 @@
 // Phase 0 signaling relay.
 //
 // Responsibilities: device presence (who is online under which ID), session
-// brokering (connect -> accept/reject), and relaying SDP and ICE candidates
-// between the two peers of a session. It never sees media or input: those flow P2P/TURN.
+// brokering (connect -> key exchange -> accept/reject), and relaying SDP and
+// ICE candidates between the two peers of a session. It never sees media or
+// input (those flow P2P/TURN) and it never sees the password: viewer and
+// agent prove it to each other with messages this server relays but cannot
+// read, and sign their SDP with the resulting key.
 //
 // Not persisted, single instance. Phase 2 replaces this with the NestJS
 // session service (Redis-backed presence for horizontal scaling, JWT auth,
@@ -131,8 +134,25 @@ export function startServer(opts: ServerOptions) {
             }
           }, PENDING_SESSION_TTL_MS).unref();
           log(`session ${s.id}: viewer ${client.ip} -> agent ${msg.device_id}`);
-          // The password is relayed for the agent to verify; it is never stored or logged.
-          return send(agent, { type: "connect_request", session_id: s.id, password: msg.password });
+          return send(agent, { type: "connect_request", session_id: s.id, hello: msg.hello });
+        }
+
+        // The two middle steps of the key exchange, before the session is
+        // accepted: each only from the side whose turn it is.
+        case "challenge": {
+          const s = sessions.get(msg.session_id);
+          if (!s || s.accepted || s.agent !== client) {
+            return send(client, { type: "error", message: "unknown session" });
+          }
+          return send(s.viewer, { type: "challenge", session_id: s.id, challenge: msg.challenge });
+        }
+
+        case "proof": {
+          const s = sessions.get(msg.session_id);
+          if (!s || s.accepted || s.viewer !== client) {
+            return send(client, { type: "error", message: "unknown session" });
+          }
+          return send(s.agent, { type: "proof", session_id: s.id, proof: msg.proof });
         }
 
         case "accept":
@@ -142,7 +162,7 @@ export function startServer(opts: ServerOptions) {
           if (msg.type === "accept") {
             s.accepted = true;
             log(`session ${s.id}: accepted`);
-            return send(s.viewer, { type: "accepted", session_id: s.id });
+            return send(s.viewer, { type: "accepted", session_id: s.id, proof: msg.proof });
           }
           log(`session ${s.id}: rejected (${msg.reason})`);
           send(s.viewer, { type: "rejected", session_id: s.id, reason: msg.reason });
@@ -154,7 +174,7 @@ export function startServer(opts: ServerOptions) {
           if (!s || !s.accepted || (s.agent !== client && s.viewer !== client)) {
             return send(client, { type: "error", message: "unknown session" });
           }
-          return send(peerOf(s, client), { type: "sdp", session_id: s.id, sdp: msg.sdp });
+          return send(peerOf(s, client), { type: "sdp", session_id: s.id, sdp: msg.sdp, mac: msg.mac });
         }
 
         case "candidate": {

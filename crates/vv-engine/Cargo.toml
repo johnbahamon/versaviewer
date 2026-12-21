@@ -9,6 +9,10 @@ repository.workspace = true
 anyhow = "1.0.104"
 bytes = "1.12.2"
 getrandom = "0.4.3"
+hex = "0.4.3"
+hmac = "0.12.1"
+sha2 = "0.10.9"
+spake2 = "0.4.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1.44"
 vv-capture = { version = "0.1.0", path = "../vv-capture" }

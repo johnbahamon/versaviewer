@@ -239,6 +239,8 @@ de consentimiento, el portapapeles ni la conexión real entre dos equipos.
   responde, ~0,3 s más por lado en lugar de los 4 s de antes (ADR-0008).
 - El portapapeles solo comparte texto (sin imágenes ni archivos).
 - Sin audio ni transferencia de archivos (fases 6–7).
-- La señalización usa `ws://` sin TLS: **solo para LAN de pruebas**. El SDP
-  incluye las huellas DTLS, así que un atacante en la red podría hacer MITM de
-  la señalización. La Fase 2 añade `wss://` y autenticación.
+- La señalización usa `ws://` sin TLS. La contraseña no viaja por ella y los
+  SDP van firmados, así que quien escuche o manipule la red no puede obtener
+  la contraseña ni meterse en una sesión (ADR-0011). Sí puede ver los ID y las
+  direcciones de red de los equipos, e impedir que se conecten. La Fase 2
+  añade `wss://`.

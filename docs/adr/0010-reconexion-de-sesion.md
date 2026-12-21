@@ -53,6 +53,6 @@ servidor aún no se ha enterado de que no está.
 | Caso | Resultado |
 |---|---|
 | El agente muere y se arranca 4 s después | vídeo de vuelta 2,7 s después del arranque |
-| El agente deja de responder 45 s | corte detectado a los 28 s; vídeo de vuelta 5,5 s después de que respondiera |
+| El agente deja de responder 45 s | corte detectado a los 28 s; vídeo de vuelta 2 s después de que respondiera |
 | Sesión con consentimiento, el agente muere | termina sin reintentar |
 | El agente se cierra con Ctrl+C o SIGTERM | sale en 0,13 s; el viewer termina sin reintentar |

@@ -45,16 +45,6 @@ pub fn generate_password() -> Result<String> {
     Ok(out)
 }
 
-/// Constant-time comparison so the response time leaks nothing about how
-/// many leading characters matched.
-pub fn constant_time_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
-    if a.len() != b.len() {
-        return false;
-    }
-    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 /// Locks out password attempts after repeated failures (exponential backoff).
 pub struct AttemptLimiter {
     failures: u32,
@@ -109,13 +99,6 @@ mod tests {
         assert_eq!(p.len(), PASSWORD_LEN);
         assert!(p.bytes().all(|b| PASSWORD_ALPHABET.contains(&b)));
         assert_ne!(p, generate_password().unwrap());
-    }
-
-    #[test]
-    fn constant_time_eq_works() {
-        assert!(constant_time_eq("abc", "abc"));
-        assert!(!constant_time_eq("abc", "abd"));
-        assert!(!constant_time_eq("abc", "abcd"));
     }
 
     #[test]

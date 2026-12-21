@@ -11,6 +11,7 @@
 //! [`ViewerEvent::Reconnecting`] and then the usual events of a new session.
 //! Sessions ended on purpose by either side are never restarted.
 
+use crate::auth::{Party, SessionKey, ViewerAuth};
 use crate::backoff::Backoff;
 use crate::clipboard::{self, ClipboardSource};
 use anyhow::Result;
@@ -256,18 +257,49 @@ async fn connect_once(
         Err(e) if e.is_retryable() => return Ok(Ended::Lost(e.to_string())),
         Err(e) => return Err(e.into()),
     };
+    // The password stays here. What goes out opens a key exchange that only
+    // someone with the same password can complete (see `crate::auth`).
+    let (auth, hello) = ViewerAuth::start(&config.password, &config.device_id);
+    let mut auth = Some(auth);
     signaling.send(ClientMessage::Connect {
         device_id: config.device_id.clone(),
-        password: config.password.clone(),
+        hello,
         protocol: PROTOCOL_VERSION,
     })?;
     sink(ViewerEvent::Status("Esperando autorización del equipo remoto...".into()));
 
+    let mut key: Option<SessionKey> = None;
     let answer_timeout = if reconnecting { RECONNECT_ANSWER_TIMEOUT } else { CONSENT_TIMEOUT };
     let answer = tokio::time::timeout(answer_timeout, async {
         loop {
             match signaling.recv().await {
-                Some(ServerMessage::Accepted { session_id }) => return Ok(session_id),
+                Some(ServerMessage::Challenge { session_id, challenge }) => {
+                    let Some(auth) = auth.take() else { continue }; // answered already
+                    let session_key = auth
+                        .finish(&challenge)
+                        .map_err(|e| Ended::Final(format!("respuesta inválida del equipo remoto: {e:#}")))?;
+                    let proof = session_key.proof(Party::Viewer, &session_id);
+                    key = Some(session_key);
+                    if signaling.send(ClientMessage::Proof { session_id, proof }).is_err() {
+                        return Err(Ended::Lost(
+                            "se perdió la conexión con el servidor de señalización".into(),
+                        ));
+                    }
+                }
+                Some(ServerMessage::Accepted { session_id, proof }) => {
+                    // Only the real agent can prove it holds the same key. A
+                    // server, or someone in between, accepting on its behalf
+                    // cannot.
+                    let proved = key
+                        .as_ref()
+                        .is_some_and(|key| key.verify_proof(Party::Agent, &session_id, &proof));
+                    if !proved {
+                        return Err(Ended::Final(
+                            "el equipo remoto no demostró conocer la contraseña: conexión no fiable".into(),
+                        ));
+                    }
+                    return Ok(session_id);
+                }
                 Some(ServerMessage::Rejected { reason, .. }) => return Err(rejected(reason)),
                 Some(ServerMessage::Error { message }) => {
                     return Err(Ended::Final(format!("error del servidor: {message}")));
@@ -286,10 +318,11 @@ async fn connect_once(
         }
     })
     .await;
-    let session_id = match answer {
-        Ok(Ok(session_id)) => session_id,
-        Ok(Err(ended)) => return Ok(ended),
-        Err(_) => {
+    let (session_id, key) = match (answer, key) {
+        (Ok(Ok(session_id)), Some(key)) => (session_id, key),
+        (Ok(Ok(_)), None) => unreachable!("accepted only after the key exchange"),
+        (Ok(Err(ended)), _) => return Ok(ended),
+        (Err(_), _) => {
             let reason = "el equipo remoto no respondió a tiempo".to_owned();
             return Ok(if reconnecting { Ended::Lost(reason) } else { Ended::Final(reason) });
         }
@@ -302,6 +335,7 @@ async fn connect_once(
         events,
         &mut signaling,
         &session_id,
+        &key,
         sink,
         commands,
         config.clipboard.as_ref(),
@@ -325,6 +359,7 @@ async fn run_session(
     mut events: mpsc::UnboundedReceiver<PeerEvent>,
     signaling: &mut SignalingClient,
     session_id: &str,
+    key: &SessionKey,
     sink: &Sink,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     clipboard_source: Option<&ClipboardSource>,
@@ -334,7 +369,14 @@ async fn run_session(
     // (`PeerEvent::LocalCandidate`), so the loop below starts before the
     // answer is in and handles the whole negotiation.
     let offer = peer.create_offer().await?;
-    signaling.send(ClientMessage::Sdp { session_id: session_id.to_owned(), sdp: offer })?;
+    // Signed with the session key: the offer names this viewer's DTLS
+    // certificate, and the agent only trusts it coming from whoever proved
+    // the password.
+    signaling.send(ClientMessage::Sdp {
+        mac: key.sign_sdp(Party::Viewer, session_id, &offer),
+        session_id: session_id.to_owned(),
+        sdp: offer,
+    })?;
 
     let decoder = spawn_decoder(sink.clone());
     let mut last_keyframe_request = Instant::now() - KEYFRAME_REQUEST_MIN_INTERVAL;
@@ -442,7 +484,17 @@ async fn run_session(
             }
             msg = signaling.recv(), if signaling_open => {
                 match msg {
-                    Some(ServerMessage::Sdp { sdp, .. }) if !answered => {
+                    Some(ServerMessage::Sdp { sdp, mac, .. }) if !answered => {
+                        // The answer names the agent's DTLS certificate. If it
+                        // is not the one the agent signed, the channel would
+                        // end at someone else.
+                        if !key.verify_sdp(Party::Agent, session_id, &sdp, &mac) {
+                            break Ended::Final(
+                                "la respuesta del equipo remoto no está firmada con la clave de sesión: \
+                                 conexión no fiable"
+                                    .into(),
+                            );
+                        }
                         peer.accept_answer(&sdp).await?;
                         answered = true;
                     }

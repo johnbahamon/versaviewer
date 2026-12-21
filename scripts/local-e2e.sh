@@ -3,7 +3,7 @@
 # and a headless viewer, all on 127.0.0.1. Each scenario is a real session.
 #
 #   scripts/local-e2e.sh                  every scenario except the clipboard one
-#   scripts/local-e2e.sh --quick          leave out the slow ones (about 1.5 min instead of 3.5)
+#   scripts/local-e2e.sh --quick          leave out the slow ones (about 1.5 min instead of 4)
 #   scripts/local-e2e.sh --clipboard      also the clipboard scenario (see below)
 #   scripts/local-e2e.sh goodbye session  only the named scenarios (naming
 #                                         `clipboard` is enough to run it)
@@ -35,6 +35,7 @@ export VV_SMOKE_NO_INPUT=1
 # name : kind : what it checks
 SCENARIOS='
 session:fast:a plain session delivers video
+wrong-password:fast:a wrong password is turned down by the agent; the right one still works
 stun-unreachable:fast:an unreachable STUN server does not delay the connection
 signaling-restart:fast:the agent re-registers after a server restart; a running session survives it
 reconnect-crash:fast:the viewer comes back by itself after the agent dies and restarts
@@ -178,6 +179,20 @@ scenario_session() {
     expect_session first
 }
 
+# The password is proved between viewer and agent and never sent (ADR-0011),
+# so it is the agent, not the server, that turns a wrong one down.
+scenario_wrong_password() {
+    start_signaling
+    start_agent
+    start_viewer wrong 3 not-the-password
+    wait_viewer 20
+    check "the wrong password was rejected" contains "$DIR/wrong.out" 'invalid credentials'
+    check "no session came of it" lacks "$DIR/wrong.out" '^connected after'
+    check "the agent reported the attempt" contains "$DIR/agent.log" 'Intento de conexión rechazado'
+    run_viewer right 3
+    expect_session right
+}
+
 # Each side waits at most 300 ms for its ICE candidates (ADR-0008). Before
 # that, a STUN server that never answers cost 4 s per side.
 scenario_stun_unreachable() {
@@ -257,11 +272,14 @@ scenario_reconnect_crash() {
 }
 
 # The agent stops answering for 45 s (a network outage, a PC asleep) and
-# then carries on. ICE needs about 30 s to call the connection failed.
+# then carries on. ICE needs about 30 s to call the connection failed, and
+# that goes for the agent too: if on waking it does not get to read that the
+# viewer hung up, it stays busy with the old session for as long. The viewer
+# is given time for that slower path as well.
 scenario_reconnect_freeze() {
     start_signaling
     start_agent
-    VV_SMOKE_RECONNECT=120 start_viewer viewer 75
+    VV_SMOKE_RECONNECT=120 start_viewer viewer 100
     check "connected" connected viewer
     sleep 4
     kill -STOP "$AGENT"

@@ -22,6 +22,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PING_INTERVAL: Duration = Duration::from_secs(15);
 /// No frame at all for this long (two pings unanswered) means the link is dead.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(40);
+/// A second chance before giving the link up. The silence may have been
+/// ours: a process that was suspended, or a machine that slept, wakes up
+/// with the idle time long gone and the server's messages still waiting to
+/// be read. Those are worth reading (one of them may say that a session
+/// ended), and if they are there the link is not dead.
+const WAKE_GRACE: Duration = Duration::from_secs(2);
 
 /// Why a connection attempt failed.
 #[derive(Debug)]
@@ -126,6 +132,10 @@ impl SignalingClient {
                 let frame = tokio::select! {
                     frame = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) => frame,
                     _ = in_tx.closed() => break "client closed".to_owned(),
+                };
+                let frame = match frame {
+                    Ok(frame) => Ok(frame),
+                    Err(_) => tokio::time::timeout(WAKE_GRACE, stream.next()).await,
                 };
                 match frame {
                     Err(_) => break "no response from the server".to_owned(),

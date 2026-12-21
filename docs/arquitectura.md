@@ -67,19 +67,26 @@ sequenceDiagram
   participant U as Usuario local
   A->>S: register {device_id}
   S-->>A: registered
-  V->>S: connect {device_id, password}
-  S->>A: connect_request {session_id, password}
-  A->>A: verificar OTP (tiempo constante, rate limit)
+  V->>S: connect {device_id, hello}
+  S->>A: connect_request {session_id, hello}
+  A->>S: challenge
+  S-->>V: challenge
+  Note over V,A: intercambio de clave con la contraseña (SPAKE2): no viaja
+  V->>S: proof
+  S->>A: proof
+  A->>A: comprobar la prueba (límite de intentos)
   A->>U: ¿Permitir acceso? (MessageBox)
   U-->>A: Sí
-  A->>S: accept
-  S-->>V: accepted
+  A->>S: accept {proof}
+  S-->>V: accepted {proof}
+  V->>V: comprobar que el agente también conoce la contraseña
   V->>V: crear PeerConnection, recolectar ICE (máx. 300 ms)
-  V->>S: sdp (offer + candidatos ya recolectados)
+  V->>S: sdp (offer + candidatos, firmado con la clave de sesión)
   S->>A: sdp (offer)
-  A->>A: crear PeerConnection + track H.264
-  A->>S: sdp (answer + candidatos ya recolectados)
+  A->>A: comprobar la firma, crear PeerConnection + track H.264
+  A->>S: sdp (answer + candidatos, firmado)
   S->>V: sdp (answer)
+  V->>V: comprobar la firma
   V-->>A: ICE checks → DTLS (P2P o TURN)
   Note over V,A: candidatos tardíos: candidate (trickle), en ambos sentidos
   A->>V: RTP H.264 (vídeo)
@@ -106,8 +113,9 @@ desatendido). Una sesión que requiere consentimiento no se retoma (ADR-0010).
 
 - **Señalización** (`crates/vv-protocol/src/signal.rs`, espejo en
   `services/signaling/src/protocol.ts`): JSON con etiqueta `type` en snake_case.
-  Versión 2 (añade `candidate`); el servidor rechaza a los clientes de otra
-  versión.
+  Versión 3; el servidor rechaza a los clientes de otra versión. La 2 añadió
+  `candidate`; la 3 saca la contraseña de la señalización: `hello`/`challenge`
+  (intercambio de clave), `proof` y SDP firmado (ADR-0011).
 - **Control** (DataChannel `control`, fiable y ordenado,
   `crates/vv-protocol/src/control.rs`):
   - Coordenadas **normalizadas** `[0,1]` → independientes de resolución y DPI.
@@ -138,16 +146,18 @@ desatendido). Una sesión que requiere consentimiento no se retoma (ADR-0010).
 |---|---|
 | Cifrado del contenido | ✅ DTLS-SRTP / DTLS-SCTP (WebRTC) |
 | Credenciales temporales | ✅ OTP de 8 caracteres (CSPRNG), rota tras cada sesión |
-| Protección contra fuerza bruta | ✅ Agente: bloqueo exponencial tras 5 fallos. Servidor: límite de intentos por IP |
+| La contraseña no sale de los equipos | ✅ Intercambio de clave autenticado (SPAKE2) y prueba mutua; el servidor la retransmite sin poder leerla (ADR-0011) |
+| Nadie en medio de la sesión | ✅ SDP firmado con la clave de sesión: una huella DTLS cambiada por el camino se detecta |
+| Protección contra fuerza bruta | ✅ Una contraseña por intento, sin comprobación fuera de línea. Agente: bloqueo exponencial tras 5 fallos. Servidor: límite de intentos por IP |
 | Consentimiento explícito | ✅ Diálogo nativo, siempre encima (Windows) |
 | Indicador visible de sesión | ✅ Título de consola + banner (Fase 1: icono de bandeja + borde) |
 | Validación de mensajes | ✅ Esquema estricto en el servidor; solo los miembros de una sesión pueden enviarle SDP |
 | Liberación de input al terminar | ✅ `release_all` al cerrar la sesión o perder el foco |
 | El usuario remoto puede terminar la sesión | ✅ Cerrar el agente despide al viewer (`bye`), que no reintenta (ADR-0010) |
 | Portapapeles | ✅ Solo texto y solo lo copiado durante la sesión (agente) o al enfocar la ventana (viewer); avisado en el consentimiento; `--no-clipboard` lo desactiva |
-| Autenticación mutua de dispositivos | ⏳ Fase 2: par de claves por dispositivo |
+| Autenticación mutua de dispositivos | ⏳ Fase 2: par de claves por dispositivo (hoy la autenticación mutua es por contraseña) |
 | RBAC, auditoría, MFA, OIDC | ⏳ Fase 2 / Fase 11 |
-| Señalización TLS | ⏳ Fase 2 (`wss://`) — hoy solo para LAN de pruebas |
+| Señalización TLS | ⏳ Fase 2 (`wss://`). Sin ella se ven los ID y las direcciones de red y se puede negar el servicio, pero no obtener la contraseña ni entrar en la sesión |
 | Actualizaciones firmadas | ⏳ Fase 12 |
 
 No se implementa: ejecución oculta, persistencia encubierta ni evasión de

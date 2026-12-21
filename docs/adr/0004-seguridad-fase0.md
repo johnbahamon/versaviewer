@@ -1,6 +1,8 @@
 # ADR-0004: Modelo de seguridad de la Fase 0 (OTP + consentimiento en el agente)
 
-- Estado: Aceptado para la Fase 0; reemplazado en la Fase 2 (2026-11-22)
+- Estado: Aceptado para la Fase 0; reemplazado en la Fase 2 (2026-11-22).
+  La forma de comprobar la contraseña cambió en el [ADR-0011](0011-autenticacion-sin-enviar-la-contrasena.md):
+  ya no pasa por el servidor y el SDP va firmado.
 
 ## Decisión
 - El **agente** genera su ID y una contraseña de un solo uso (CSPRNG del SO) y
