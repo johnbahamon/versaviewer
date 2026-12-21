@@ -15,11 +15,12 @@
 | [0005](adr/0005-input-teclas-fisicas.md) | Input con teclas físicas y coordenadas normalizadas |
 | [0006](adr/0006-senalizacion-fase0.md) | Señalización mínima Node + ws |
 | [0007](adr/0007-tuberia-gpu.md) | Tubería de vídeo en GPU en Windows (D3D11 + Media Foundation) |
+| [0008](adr/0008-ice-y-reconexion.md) | Candidatos ICE con espera acotada + trickle; reconexión del agente |
 
 ## Desarrollo
 
 ```sh
-cargo test --workspace                     # Rust (incluye loopback WebRTC)
+cargo test --workspace                     # Rust (incluye loopback WebRTC y reconexión del agente)
 cargo clippy --workspace --all-targets
 (cd services/signaling && npm test)        # señalización
 cargo xwin build --release --target x86_64-pc-windows-msvc -p vv-agent

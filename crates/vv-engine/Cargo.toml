@@ -20,4 +20,7 @@ vv-transport = { version = "0.1.0", path = "../vv-transport" }
 
 [dev-dependencies]
 anyhow = "1.0.104"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time"] }
+futures-util = "0.3.34"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-tungstenite = "0.30.0"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

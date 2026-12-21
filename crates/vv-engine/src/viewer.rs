@@ -102,28 +102,47 @@ async fn run(
     .map_err(|_| anyhow!("el equipo remoto no respondió a tiempo"))??;
 
     sink(ViewerEvent::Status("Negociando conexión WebRTC...".into()));
-    let (mut peer, mut events) = Peer::new(Role::Viewer, &config.transport).await?;
-    let offer = peer.create_offer().await?;
-    signaling.send(ClientMessage::Sdp { session_id: session_id.clone(), sdp: offer })?;
+    let (mut peer, events) = Peer::new(Role::Viewer, &config.transport).await?;
+    let result = run_session(&mut peer, events, &mut signaling, &session_id, &sink, &mut input).await;
 
-    let answer = loop {
-        match signaling.recv().await {
-            Some(ServerMessage::Sdp { sdp, .. }) => break sdp,
-            Some(ServerMessage::Hangup { .. }) => bail!("el equipo remoto cerró la sesión"),
-            Some(_) => continue,
-            None => bail!("se perdió la conexión con el servidor de señalización"),
-        }
-    };
-    peer.accept_answer(&answer).await?;
+    let _ = signaling.send(ClientMessage::Hangup { session_id });
+    peer.close().await;
+    // Give the WebSocket writer a moment to flush the hangup.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    result
+}
+
+/// Negotiates and runs the session on `peer`. Returns the end reason.
+async fn run_session(
+    peer: &mut Peer,
+    mut events: mpsc::UnboundedReceiver<PeerEvent>,
+    signaling: &mut SignalingClient,
+    session_id: &str,
+    sink: &Sink,
+    input: &mut mpsc::UnboundedReceiver<ControlMessage>,
+) -> Result<String> {
+    // Trickle ICE: the offer goes out right away and the candidates follow
+    // (`PeerEvent::LocalCandidate`), so the loop below starts before the
+    // answer is in and handles the whole negotiation.
+    let offer = peer.create_offer().await?;
+    signaling.send(ClientMessage::Sdp { session_id: session_id.to_owned(), sdp: offer })?;
 
     let decoder = spawn_decoder(sink.clone());
     let mut last_keyframe_request = Instant::now() - KEYFRAME_REQUEST_MIN_INTERVAL;
+    let mut answered = false;
+    let mut signaling_open = true;
 
     let reason = loop {
         tokio::select! {
             evt = events.recv() => {
                 let Some(evt) = evt else { break "conexión cerrada".to_string() };
                 match evt {
+                    PeerEvent::LocalCandidate(candidate) => {
+                        let _ = signaling.send(ClientMessage::Candidate {
+                            session_id: session_id.to_owned(),
+                            candidate,
+                        });
+                    }
                     PeerEvent::State(ConnectionState::Connected) => {
                         sink(ViewerEvent::Connected);
                     }
@@ -169,18 +188,34 @@ async fn run(
                     }
                 }
             }
-            msg = signaling.recv() => {
-                if let Some(ServerMessage::Hangup { .. }) = msg {
-                    break "el equipo remoto cerró la sesión".to_string();
+            msg = signaling.recv(), if signaling_open => {
+                match msg {
+                    Some(ServerMessage::Sdp { sdp, .. }) if !answered => {
+                        peer.accept_answer(&sdp).await?;
+                        answered = true;
+                    }
+                    Some(ServerMessage::Candidate { candidate, .. }) => {
+                        if let Err(e) = peer.add_remote_candidate(&candidate).await {
+                            tracing::warn!("remote ICE candidate ignored: {e:#}");
+                        }
+                    }
+                    Some(ServerMessage::Hangup { .. }) => {
+                        break "el equipo remoto cerró la sesión".to_string();
+                    }
+                    Some(_) => {}
+                    None if !answered => {
+                        bail!("se perdió la conexión con el servidor de señalización");
+                    }
+                    None => {
+                        // Signaling is only needed to set the session up; once
+                        // negotiated, media and input are peer-to-peer.
+                        signaling_open = false;
+                        tracing::warn!("signaling connection lost; the session continues peer-to-peer");
+                    }
                 }
             }
         }
     };
-
-    let _ = signaling.send(ClientMessage::Hangup { session_id });
-    peer.close().await;
-    // Give the WebSocket writer a moment to flush the hangup.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     Ok(reason)
 }
 

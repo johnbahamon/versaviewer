@@ -151,6 +151,12 @@ fn print_event(event: AgentEvent, unattended: bool) {
             println!("  Comparta el ID y la contraseña solo con quien le dará soporte.\n");
             set_indicator(false);
         }
+        AgentEvent::Offline { reason, retry_in } => {
+            println!(
+                "  Sin conexión con el servidor ({reason}). Reintentando en {} s...",
+                retry_in.as_secs().max(1)
+            );
+        }
         AgentEvent::SessionStarted { session_id } => {
             set_indicator(true);
             println!("\n  ██ SESIÓN REMOTA ACTIVA ██  ({session_id})");

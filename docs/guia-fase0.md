@@ -77,6 +77,11 @@ Verás el ID y una contraseña de un solo uso:
 Windows Defender Firewall preguntará por el acceso a la red: permite **redes
 privadas** (WebRTC necesita UDP entrante).
 
+El agente puede quedarse abierto: si el servidor de señalización aún no está
+arrancado, se reinicia o se cae la red, avisa (`Sin conexión con el
+servidor... Reintentando en N s`) y vuelve a registrarse solo con el mismo ID.
+Una sesión en curso no se corta por ello.
+
 **Modo desatendido** (para no tener que ir al PC a aceptar cada sesión — sigue
 exigiendo contraseña y sigue mostrando el indicador de sesión):
 
@@ -154,7 +159,8 @@ Opciones para diagnosticar:
 
 | Síntoma | Causa probable |
 |---|---|
-| `device offline` | El agente no está conectado al mismo servidor / ID mal escrito. |
+| `device offline` | El agente no está conectado al mismo servidor / ID mal escrito. Tras reiniciar el servidor el agente tarda hasta 30 s en volver. |
+| `protocol mismatch` / `unsupported protocol` | Agente, viewer y servidor son de versiones distintas: actualiza los tres (recompila y copia de nuevo `vv-agent.exe`). |
 | Se queda en "Negociando conexión WebRTC" | Firewall de Windows bloqueando UDP; permite el exe en redes privadas. |
 | Pantalla negra en apps elevadas / UAC | Limitación conocida de la Fase 0 (ver abajo). |
 | El mouse no actúa sobre el Administrador de tareas | UIPI: un agente no elevado no puede inyectar en ventanas elevadas. |
@@ -172,7 +178,8 @@ Opciones para diagnosticar:
   milisegundos por etapa (captura, conversión, codificación, decodificación).
 - No ve el escritorio seguro (UAC, pantalla de bloqueo) ni puede enviar
   Ctrl+Alt+Supr: requiere el agente como **servicio de Windows** (Fase 2).
-- ICE no-trickle: la conexión tarda 1–4 s en establecerse.
+- La conexión se establece en ~0,3 s en LAN; si el servidor STUN/TURN no
+  responde, ~0,3 s más por lado en lugar de los 4 s de antes (ADR-0008).
 - Sin audio, portapapeles ni transferencia de archivos (fases 6–7).
 - La señalización usa `ws://` sin TLS: **solo para LAN de pruebas**. El SDP
   incluye las huellas DTLS, así que un atacante en la red podría hacer MITM de

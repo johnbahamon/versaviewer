@@ -1,6 +1,6 @@
 //! Signaling messages (agent/viewer <-> signaling server).
 //!
-//! Flow (Phase 0, non-trickle ICE):
+//! Flow (trickle ICE since protocol version 2):
 //!
 //! ```text
 //! agent  -> server : Register { device_id }
@@ -11,8 +11,13 @@
 //! server -> viewer : Accepted { session_id } | Rejected { .. }
 //! viewer -> server : Sdp { session_id, sdp }          (offer, relayed to agent)
 //! agent  -> server : Sdp { session_id, sdp }          (answer, relayed to viewer)
+//! any    -> server : Candidate { session_id, candidate }  (relayed as gathered)
 //! any    -> server : Hangup { session_id }
 //! ```
+//!
+//! Offer and answer are sent as soon as they exist, without waiting for ICE
+//! gathering; each side then trickles its candidates. A sender always emits
+//! its `Sdp` before its first `Candidate`, and the server preserves order.
 //!
 //! The one-time password is generated and checked **by the agent**; the
 //! server relays it but never stores it. This is a Phase 0 simplification:
@@ -35,6 +40,9 @@ pub enum ClientMessage {
     Reject { session_id: String, reason: String },
     /// SDP offer/answer, relayed to the other side of the session.
     Sdp { session_id: String, sdp: String },
+    /// One local ICE candidate (JSON `RTCIceCandidateInit`), relayed to the
+    /// other side of the session.
+    Candidate { session_id: String, candidate: String },
     /// Either side ends the session.
     Hangup { session_id: String },
 }
@@ -53,6 +61,8 @@ pub enum ServerMessage {
     Rejected { session_id: Option<String>, reason: String },
     /// SDP relayed from the other peer.
     Sdp { session_id: String, sdp: String },
+    /// ICE candidate relayed from the other peer.
+    Candidate { session_id: String, candidate: String },
     /// The other side ended the session (or disconnected).
     Hangup { session_id: String },
     /// Protocol / server-side error.
@@ -68,12 +78,12 @@ mod tests {
         let msg = ClientMessage::Connect {
             device_id: "123456789".into(),
             password: "abc123".into(),
-            protocol: 1,
+            protocol: 2,
         };
         let json = crate::encode(&msg).unwrap();
         assert_eq!(
             json,
-            r#"{"type":"connect","device_id":"123456789","password":"abc123","protocol":1}"#
+            r#"{"type":"connect","device_id":"123456789","password":"abc123","protocol":2}"#
         );
         assert_eq!(crate::decode::<ClientMessage>(&json).unwrap(), msg);
     }
@@ -83,5 +93,16 @@ mod tests {
         let msg = ServerMessage::Rejected { session_id: None, reason: "offline".into() };
         let json = crate::encode(&msg).unwrap();
         assert_eq!(crate::decode::<ServerMessage>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn candidate_has_the_same_shape_in_both_directions() {
+        let json = r#"{"type":"candidate","session_id":"s1","candidate":"{}"}"#;
+        let client = ClientMessage::Candidate { session_id: "s1".into(), candidate: "{}".into() };
+        assert_eq!(crate::encode(&client).unwrap(), json);
+        assert_eq!(
+            crate::decode::<ServerMessage>(json).unwrap(),
+            ServerMessage::Candidate { session_id: "s1".into(), candidate: "{}".into() }
+        );
     }
 }

@@ -5,7 +5,7 @@
 ## Decisión
 Un relay WebSocket de ~250 líneas (`services/signaling`) en TypeScript con la
 librería `ws`, en memoria y en una sola instancia. ICE no-trickle (un SDP
-completo por lado).
+completo por lado; sustituido por el [ADR-0008](0008-ice-y-reconexion.md)).
 
 ## Motivos
 El blueprint pide priorizar la viabilidad del motor y no empezar por el

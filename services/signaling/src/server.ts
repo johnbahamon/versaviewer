@@ -1,8 +1,8 @@
 // Phase 0 signaling relay.
 //
 // Responsibilities: device presence (who is online under which ID), session
-// brokering (connect -> accept/reject), and relaying SDP between the two
-// peers of a session. It never sees media or input: those flow P2P/TURN.
+// brokering (connect -> accept/reject), and relaying SDP and ICE candidates
+// between the two peers of a session. It never sees media or input: those flow P2P/TURN.
 //
 // Not persisted, single instance. Phase 2 replaces this with the NestJS
 // session service (Redis-backed presence for horizontal scaling, JWT auth,
@@ -154,6 +154,18 @@ export function startServer(opts: ServerOptions) {
             return send(client, { type: "error", message: "unknown session" });
           }
           return send(peerOf(s, client), { type: "sdp", session_id: s.id, sdp: msg.sdp });
+        }
+
+        case "candidate": {
+          const s = sessions.get(msg.session_id);
+          if (!s || !s.accepted || (s.agent !== client && s.viewer !== client)) {
+            return send(client, { type: "error", message: "unknown session" });
+          }
+          return send(peerOf(s, client), {
+            type: "candidate",
+            session_id: s.id,
+            candidate: msg.candidate,
+          });
         }
 
         case "hangup": {

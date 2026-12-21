@@ -2,6 +2,8 @@
 //! a few seconds, sends a harmless mouse move, then disconnects.
 //!
 //! cargo run -p vv-engine --example headless_viewer -- ws://127.0.0.1:8080 <ID> <PASSWORD> [secs]
+//!
+//! Silent unless `RUST_LOG` is set (e.g. `RUST_LOG=info,rtc_ice=debug`).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -10,6 +12,12 @@ use vv_engine::{ControlMessage, TransportConfig};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if std::env::var_os("RUST_LOG").is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_writer(std::io::stderr)
+            .init();
+    }
     let mut args = std::env::args().skip(1);
     let (Some(url), Some(id), Some(password)) = (args.next(), args.next(), args.next()) else {
         anyhow::bail!("usage: headless_viewer <ws-url> <device-id> <password> [secs]");
@@ -32,7 +40,7 @@ async fn main() -> anyhow::Result<()> {
             signaling_url: url,
             device_id: id,
             password,
-            transport: TransportConfig { ice_servers: vec![], relay_only: false },
+            transport: TransportConfig { ice_servers: vec![], ..Default::default() },
         },
         move |e| {
             let mut s = s.lock().unwrap();

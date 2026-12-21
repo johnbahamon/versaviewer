@@ -1,7 +1,7 @@
 // Mirror of crates/vv-protocol/src/signal.rs. Keep both in sync; the Rust
 // tests pin the JSON shape (snake_case `type` tag).
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export type ClientMessage =
   | { type: "register"; device_id: string; protocol: number }
@@ -9,6 +9,7 @@ export type ClientMessage =
   | { type: "accept"; session_id: string }
   | { type: "reject"; session_id: string; reason: string }
   | { type: "sdp"; session_id: string; sdp: string }
+  | { type: "candidate"; session_id: string; candidate: string }
   | { type: "hangup"; session_id: string };
 
 export type ServerMessage =
@@ -17,12 +18,15 @@ export type ServerMessage =
   | { type: "accepted"; session_id: string }
   | { type: "rejected"; session_id: string | null; reason: string }
   | { type: "sdp"; session_id: string; sdp: string }
+  | { type: "candidate"; session_id: string; candidate: string }
   | { type: "hangup"; session_id: string }
   | { type: "error"; message: string };
 
 const DEVICE_ID = /^[0-9]{9}$/;
 const SESSION_ID = /^[0-9a-f-]{36}$/;
 const MAX_FIELD = 64 * 1024;
+/** A JSON `RTCIceCandidateInit` is a few hundred bytes. */
+const MAX_CANDIDATE = 2048;
 
 function str(v: unknown, max = 256): v is string {
   return typeof v === "string" && v.length > 0 && v.length <= max;
@@ -60,6 +64,10 @@ export function parseClientMessage(raw: string): ClientMessage | null {
     case "sdp":
       return str(m.session_id) && SESSION_ID.test(m.session_id) && str(m.sdp, MAX_FIELD)
         ? { type: "sdp", session_id: m.session_id, sdp: m.sdp }
+        : null;
+    case "candidate":
+      return str(m.session_id) && SESSION_ID.test(m.session_id) && str(m.candidate, MAX_CANDIDATE)
+        ? { type: "candidate", session_id: m.session_id, candidate: m.candidate }
         : null;
     default:
       return null;

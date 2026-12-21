@@ -15,7 +15,10 @@ pub mod control;
 pub mod signal;
 
 /// Protocol version spoken by this build. Bumped on any breaking change.
-pub const PROTOCOL_VERSION: u32 = 1;
+///
+/// * 1 — Phase 0: complete SDP (non-trickle ICE).
+/// * 2 — trickle ICE: `candidate` signaling messages.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// Label of the reliable, ordered DataChannel used for control/input messages.
 pub const CONTROL_CHANNEL_LABEL: &str = "control";

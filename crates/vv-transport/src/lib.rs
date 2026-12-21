@@ -1,4 +1,4 @@
-//! Connection Engine (Phase 0).
+//! Connection Engine.
 //!
 //! * [`signaling`] — WebSocket client for the signaling server.
 //! * [`peer`] — WebRTC peer connection with the VersaViewer media layout:
@@ -14,7 +14,7 @@ pub mod signaling;
 mod video;
 
 pub use peer::{Peer, PeerEvent, Role};
-pub use signaling::{SignalingClient, SignalingSender};
+pub use signaling::{ConnectError, SignalingClient};
 pub use webrtc::peer_connection::RTCPeerConnectionState as ConnectionState;
 
 /// STUN/TURN server entry.
@@ -30,7 +30,16 @@ pub struct TransportConfig {
     pub ice_servers: Vec<IceServer>,
     /// Only use TURN relay candidates (privacy mode / TURN fallback testing).
     pub relay_only: bool,
+    /// How long an offer/answer is held back for ICE candidates to be
+    /// gathered into it. Candidates that take longer are trickled. Zero
+    /// trickles everything (see [`peer`] for why that is slower on fast paths).
+    pub gather_wait: std::time::Duration,
 }
+
+/// Enough for a STUN round trip on an ordinary connection, and short enough
+/// that an unreachable STUN/TURN server is barely noticed (each side waits
+/// once: this bounds the cost per session at twice this value).
+pub const DEFAULT_GATHER_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 
 impl Default for TransportConfig {
     fn default() -> Self {
@@ -40,6 +49,7 @@ impl Default for TransportConfig {
                 ..Default::default()
             }],
             relay_only: false,
+            gather_wait: DEFAULT_GATHER_WAIT,
         }
     }
 }
@@ -68,6 +78,6 @@ impl TransportConfig {
                 credential: turn_pass.unwrap_or_default(),
             });
         }
-        Self { ice_servers, relay_only }
+        Self { ice_servers, relay_only, gather_wait: DEFAULT_GATHER_WAIT }
     }
 }

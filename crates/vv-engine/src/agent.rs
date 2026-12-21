@@ -12,9 +12,14 @@
 //! * Only one session at a time. While it is active the app is told via
 //!   [`AgentEvent::SessionStarted`] so it can show a visible indicator.
 //! * Media and input are end-to-end encrypted by WebRTC (DTLS-SRTP/SCTP).
+//!
+//! Availability: the agent keeps itself registered. If the signaling server
+//! is unreachable or the connection drops it reconnects with backoff, under
+//! the same device ID and password. A session that is already running is not
+//! interrupted by that: it only needs signaling to start.
 
 use crate::credentials::{self, AttemptLimiter};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
@@ -24,9 +29,12 @@ use vv_codec::{EncodedFrame, EncoderSettings, H264Encoder};
 use vv_protocol::PROTOCOL_VERSION;
 use vv_protocol::control::ControlMessage;
 use vv_protocol::signal::{ClientMessage, ServerMessage};
-use vv_transport::{
-    ConnectionState, Peer, PeerEvent, Role, SignalingClient, SignalingSender, TransportConfig,
-};
+use vv_transport::{ConnectionState, Peer, PeerEvent, Role, SignalingClient, TransportConfig};
+
+/// How long the server may take to confirm a registration.
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
+const RECONNECT_MIN: Duration = Duration::from_secs(1);
+const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub enum ConsentPolicy {
@@ -51,7 +59,11 @@ pub trait ConsentPrompt: Send + Sync + 'static {
 #[derive(Debug, Clone)]
 pub enum AgentEvent {
     /// Registered with the server; show these credentials to the user.
+    /// Emitted again after every reconnection.
     Ready { device_id: String, password: String },
+    /// Not reachable for new sessions: the signaling server cannot be reached
+    /// or the connection dropped. The agent tries again in `retry_in`.
+    Offline { reason: String, retry_in: Duration },
     /// A remote session is now active (show a visible indicator!).
     SessionStarted { session_id: String },
     SessionEnded { session_id: String, reason: String },
@@ -78,7 +90,12 @@ enum Phase {
     AwaitingConsent { session_id: String },
     /// Accepted; waiting for the viewer's SDP offer.
     AwaitingOffer { session_id: String },
-    Active { session_id: String, stop: watch::Sender<bool> },
+    Active {
+        session_id: String,
+        stop: watch::Sender<bool>,
+        /// The viewer's ICE candidates, relayed to the session task.
+        candidates: mpsc::UnboundedSender<String>,
+    },
 }
 
 impl Phase {
@@ -92,7 +109,64 @@ impl Phase {
     }
 }
 
-/// Runs the agent until the signaling connection closes.
+/// Connection to the signaling server.
+enum Link {
+    Down,
+    /// Connected and `Register` sent; the server has until `deadline` to confirm.
+    Registering { client: SignalingClient, deadline: tokio::time::Instant },
+    Up(SignalingClient),
+}
+
+impl Link {
+    /// Sends if connected. A failed send needs no handling here: it means the
+    /// connection is going away, which the receive side reports.
+    fn send(&self, msg: ClientMessage) {
+        if let Link::Registering { client, .. } | Link::Up(client) = self
+            && client.send(msg).is_err()
+        {
+            tracing::debug!("signaling message dropped: connection closing");
+        }
+    }
+
+    /// Next server message; `None` when the connection is lost. Never
+    /// resolves while down.
+    async fn recv(&mut self) -> Option<ServerMessage> {
+        match self {
+            Link::Registering { client, .. } | Link::Up(client) => client.recv().await,
+            Link::Down => std::future::pending().await,
+        }
+    }
+}
+
+/// Reconnection delays: 1 s, 2 s, 4 s... up to 30 s, each varied by ±20 % so
+/// that many agents do not all come back at the same instant after a server
+/// restart.
+#[derive(Default)]
+struct Backoff {
+    attempt: u32,
+}
+
+impl Backoff {
+    fn next_delay(&mut self) -> Duration {
+        let base = RECONNECT_MIN.saturating_mul(1 << self.attempt.min(5)).min(RECONNECT_MAX);
+        self.attempt = self.attempt.saturating_add(1);
+        let mut byte = [0u8; 1];
+        // Jitter is not security relevant: fall back to none if the RNG fails.
+        let jitter = match getrandom::fill(&mut byte) {
+            Ok(()) => f32::from(byte[0]) / 255.0,
+            Err(_) => 0.5,
+        };
+        base.mul_f32(0.8 + 0.4 * jitter)
+    }
+
+    fn reset(&mut self) {
+        self.attempt = 0;
+    }
+}
+
+/// Runs the agent. It stays registered with the signaling server for as long
+/// as the process lives, reconnecting by itself, so this only returns on an
+/// error that retrying cannot fix (bad configuration).
 pub async fn run_agent(
     config: AgentConfig,
     prompt: Arc<dyn ConsentPrompt>,
@@ -114,24 +188,63 @@ pub async fn run_agent(
         ConsentPolicy::Unattended { password } => password.clone(),
     };
 
-    let mut signaling = SignalingClient::connect(&config.signaling_url).await?;
-    signaling.send(ClientMessage::Register {
-        device_id: device_id.clone(),
-        protocol: PROTOCOL_VERSION,
-    })?;
-
     let (consent_tx, mut consent_rx) = mpsc::unbounded_channel::<(String, bool)>();
     let (ended_tx, mut ended_rx) = mpsc::unbounded_channel::<(String, String)>();
+    // Session tasks send their signaling messages through this loop instead
+    // of holding a connection, so they outlive the one they started on.
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<ClientMessage>();
     let mut limiter = AttemptLimiter::default();
     let mut phase = Phase::Idle;
     let config = Arc::new(config);
 
+    let mut link = Link::Down;
+    let mut backoff = Backoff::default();
+    let mut next_attempt = tokio::time::Instant::now();
+
     loop {
+        let is_down = matches!(link, Link::Down);
+        let register_deadline = match &link {
+            Link::Registering { deadline, .. } => Some(*deadline),
+            _ => None,
+        };
+        // Set by the branches below when the connection has to be given up.
+        let mut lost: Option<String> = None;
+
         tokio::select! {
-            msg = signaling.recv() => {
-                let Some(msg) = msg else { break };
+            _ = tokio::time::sleep_until(next_attempt), if is_down => {
+                // Awaited in place: while down there is nothing else urgent
+                // for this loop, and a running session has its own task.
+                match SignalingClient::connect(&config.signaling_url).await {
+                    Ok(client) => {
+                        let _ = client.send(ClientMessage::Register {
+                            device_id: device_id.clone(),
+                            protocol: PROTOCOL_VERSION,
+                        });
+                        let deadline = tokio::time::Instant::now() + REGISTER_TIMEOUT;
+                        link = Link::Registering { client, deadline };
+                    }
+                    Err(e) if e.is_retryable() => lost = Some(e.to_string()),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            _ = tokio::time::sleep_until(register_deadline.unwrap_or(next_attempt)),
+                if register_deadline.is_some() =>
+            {
+                lost = Some("the server did not confirm the registration".into());
+            }
+            msg = link.recv() => {
+                let Some(msg) = msg else {
+                    let lost = Some("signaling connection lost".to_owned());
+                    go_offline(&mut link, &mut phase, &mut backoff, &mut next_attempt, lost, &on_event);
+                    continue;
+                };
                 match msg {
                     ServerMessage::Registered { device_id } => {
+                        link = match std::mem::replace(&mut link, Link::Down) {
+                            Link::Registering { client, .. } | Link::Up(client) => Link::Up(client),
+                            Link::Down => Link::Down,
+                        };
+                        backoff.reset();
                         on_event(AgentEvent::Ready { device_id, password: password.clone() });
                     }
                     ServerMessage::ConnectRequest { session_id, password: offered } => {
@@ -141,21 +254,21 @@ pub async fn run_agent(
                             reason: reason.to_owned(),
                         };
                         if !matches!(phase, Phase::Idle) {
-                            signaling.send(reject("busy"))?;
+                            link.send(reject("busy"));
                         } else if let Some(wait) = limiter.locked(now) {
-                            signaling.send(reject(&format!(
+                            link.send(reject(&format!(
                                 "too many failed attempts, retry in {}s", wait.as_secs() + 1
-                            )))?;
+                            )));
                         } else if !credentials::constant_time_eq(&offered, &password) {
                             limiter.record_failure(now);
                             tracing::warn!(%session_id, "connection attempt with wrong password");
                             on_event(AgentEvent::Rejected { reason: "wrong password".into() });
-                            signaling.send(reject("invalid credentials"))?;
+                            link.send(reject("invalid credentials"));
                         } else {
                             limiter.record_success();
                             match &config.consent {
                                 ConsentPolicy::Unattended { .. } => {
-                                    signaling.send(ClientMessage::Accept { session_id: session_id.clone() })?;
+                                    link.send(ClientMessage::Accept { session_id: session_id.clone() });
                                     phase = Phase::AwaitingOffer { session_id };
                                 }
                                 ConsentPolicy::Prompt => {
@@ -181,21 +294,29 @@ pub async fn run_agent(
                             continue;
                         }
                         let (stop_tx, stop_rx) = watch::channel(false);
-                        let sender = signaling.sender();
+                        let (candidates_tx, candidates_rx) = mpsc::unbounded_channel();
+                        let outbound = outbound_tx.clone();
                         let ended = ended_tx.clone();
                         let cfg = config.clone();
                         let id = session_id.clone();
                         tokio::spawn(async move {
-                            let reason = match run_session(&cfg, &id, &sdp, &sender, stop_rx).await {
+                            let run = run_session(&cfg, &id, &sdp, &outbound, stop_rx, candidates_rx);
+                            let reason = match run.await {
                                 Ok(reason) => reason,
                                 Err(e) => format!("error: {e:#}"),
                             };
-                            let _ = sender.send(ClientMessage::Hangup { session_id: id.clone() });
+                            let _ = outbound.send(ClientMessage::Hangup { session_id: id.clone() });
                             let _ = ended.send((id, reason));
                         });
                         on_event(AgentEvent::SessionStarted { session_id: session_id.clone() });
-                        phase = Phase::Active { session_id, stop: stop_tx };
+                        phase = Phase::Active { session_id, stop: stop_tx, candidates: candidates_tx };
                     }
+                    ServerMessage::Candidate { session_id, candidate } => match &phase {
+                        Phase::Active { session_id: active, candidates, .. } if *active == session_id => {
+                            let _ = candidates.send(candidate);
+                        }
+                        _ => tracing::debug!("ICE candidate for unknown session ignored"),
+                    },
                     ServerMessage::Hangup { session_id } => {
                         if phase.session_id() == Some(session_id.as_str()) {
                             match &phase {
@@ -204,22 +325,26 @@ pub async fn run_agent(
                             }
                         }
                     }
+                    ServerMessage::Error { message } if register_deadline.is_some() => {
+                        lost = Some(format!("the server refused the registration: {message}"));
+                    }
                     ServerMessage::Error { message } => tracing::warn!("server error: {message}"),
                     other => tracing::debug!("ignored server message: {other:?}"),
                 }
             }
+            Some(msg) = outbound_rx.recv() => link.send(msg),
             Some((session_id, accepted)) = consent_rx.recv() => {
                 if !matches!(&phase, Phase::AwaitingConsent { session_id: s } if *s == session_id) {
-                    continue; // viewer gave up meanwhile
+                    continue; // viewer gave up (or the connection dropped) meanwhile
                 }
                 if accepted {
-                    signaling.send(ClientMessage::Accept { session_id: session_id.clone() })?;
+                    link.send(ClientMessage::Accept { session_id: session_id.clone() });
                     phase = Phase::AwaitingOffer { session_id };
                 } else {
-                    signaling.send(ClientMessage::Reject {
+                    link.send(ClientMessage::Reject {
                         session_id,
                         reason: "rejected by the remote user".into(),
-                    })?;
+                    });
                     phase = Phase::Idle;
                 }
             }
@@ -232,12 +357,34 @@ pub async fn run_agent(
                 }
             }
         }
-    }
 
-    if let Phase::Active { stop, .. } = &phase {
-        let _ = stop.send(true);
+        go_offline(&mut link, &mut phase, &mut backoff, &mut next_attempt, lost, &on_event);
     }
-    Err(anyhow!("signaling connection lost"))
+}
+
+/// Drops the signaling connection (if `lost` says why) and schedules the next
+/// attempt. A session that is already running keeps going: media and input
+/// are peer-to-peer. One still being set up cannot complete without the
+/// server, so it is forgotten.
+fn go_offline(
+    link: &mut Link,
+    phase: &mut Phase,
+    backoff: &mut Backoff,
+    next_attempt: &mut tokio::time::Instant,
+    lost: Option<String>,
+    on_event: &EventSink,
+) {
+    let Some(reason) = lost else { return };
+    *link = Link::Down;
+    if !matches!(phase, Phase::Active { .. }) {
+        *phase = Phase::Idle;
+    }
+    let retry_in = backoff.next_delay();
+    *next_attempt = tokio::time::Instant::now() + retry_in;
+    // The event is what the app shows; logging it as a warning too would
+    // print every retry twice.
+    tracing::debug!("signaling unavailable ({reason}); retrying in {:.0?}", retry_in);
+    on_event(AgentEvent::Offline { reason, retry_in });
 }
 
 /// Runs one accepted session to completion. Returns the end reason.
@@ -245,12 +392,35 @@ async fn run_session(
     config: &AgentConfig,
     session_id: &str,
     offer: &str,
-    signaling: &SignalingSender,
-    mut stop: watch::Receiver<bool>,
+    signaling: &mpsc::UnboundedSender<ClientMessage>,
+    stop: watch::Receiver<bool>,
+    remote_candidates: mpsc::UnboundedReceiver<String>,
 ) -> Result<String> {
-    let (mut peer, mut events) = Peer::new(Role::Agent, &config.transport).await?;
+    let (mut peer, events) = Peer::new(Role::Agent, &config.transport).await?;
+    let result =
+        drive_session(config, session_id, offer, signaling, &mut peer, events, stop, remote_candidates)
+            .await;
+    peer.close().await;
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive_session(
+    config: &AgentConfig,
+    session_id: &str,
+    offer: &str,
+    signaling: &mpsc::UnboundedSender<ClientMessage>,
+    peer: &mut Peer,
+    mut events: mpsc::UnboundedReceiver<PeerEvent>,
+    mut stop: watch::Receiver<bool>,
+    mut remote_candidates: mpsc::UnboundedReceiver<String>,
+) -> Result<String> {
+    // Answer first, start capturing after: the ICE/DTLS handshake then runs
+    // while the video pipeline initialises instead of waiting behind it.
     let answer = peer.answer_offer(offer).await?;
-    signaling.send(ClientMessage::Sdp { session_id: session_id.to_owned(), sdp: answer })?;
+    let _ = signaling.send(ClientMessage::Sdp { session_id: session_id.to_owned(), sdp: answer });
+
+    let (input_tx, input_thread) = spawn_input(config.display)?;
 
     let stop_capture = Arc::new(AtomicBool::new(false));
     let keyframe = Arc::new(AtomicBool::new(true));
@@ -258,7 +428,7 @@ async fn run_session(
     // packet would be dropped by the stack (and logged).
     let connected = Arc::new(AtomicBool::new(false));
     let (frames_tx, mut frames_rx) = mpsc::channel::<(EncodedFrame, Duration)>(2);
-    let (dims_tx, dims_rx) = tokio::sync::oneshot::channel();
+    let (dims_tx, mut dims_rx) = tokio::sync::oneshot::channel();
     let capture = spawn_video(
         config.display,
         config.encoder,
@@ -269,15 +439,38 @@ async fn run_session(
         stop_capture.clone(),
         dims_tx,
     );
-    let (width, height) = dims_rx.await.context("capture thread died")??;
 
-    let (input_tx, input_thread) = spawn_input(config.display)?;
+    // Encoded size, once the video pipeline is up. The viewer is told as soon
+    // as both this and the control channel exist, whichever comes last.
+    let mut screen: Option<(u32, u32)> = None;
+    let mut control_open = false;
+    let mut frames_open = true;
 
     let reason = loop {
         tokio::select! {
             _ = stop.changed() => break "ended by viewer".to_string(),
-            frame = frames_rx.recv() => {
+            dims = &mut dims_rx, if screen.is_none() => match dims {
+                Ok(Ok((width, height))) => {
+                    screen = Some((width, height));
+                    if control_open {
+                        let _ = peer.send_control(&ControlMessage::ScreenInfo { width, height }).await;
+                    }
+                }
+                Ok(Err(e)) => break format!("error: {e:#}"),
+                Err(_) => break "error: capture thread died".to_string(),
+            },
+            Some(candidate) = remote_candidates.recv() => {
+                if let Err(e) = peer.add_remote_candidate(&candidate).await {
+                    tracing::warn!("remote ICE candidate ignored: {e:#}");
+                }
+            }
+            frame = frames_rx.recv(), if frames_open => {
                 let Some((frame, duration)) = frame else {
+                    if screen.is_none() {
+                        // The pipeline never started: its error arrives on `dims_rx`.
+                        frames_open = false;
+                        continue;
+                    }
                     break "screen capture stopped".to_string();
                 };
                 if !connected.load(Ordering::Relaxed) {
@@ -290,6 +483,12 @@ async fn run_session(
             evt = events.recv() => {
                 let Some(evt) = evt else { break "connection closed".to_string() };
                 match evt {
+                    PeerEvent::LocalCandidate(candidate) => {
+                        let _ = signaling.send(ClientMessage::Candidate {
+                            session_id: session_id.to_owned(),
+                            candidate,
+                        });
+                    }
                     PeerEvent::State(ConnectionState::Connected) => {
                         tracing::info!("session {session_id}: peer connected");
                         keyframe.store(true, Ordering::Relaxed);
@@ -299,7 +498,10 @@ async fn run_session(
                         break format!("connection {s}");
                     }
                     PeerEvent::ControlOpen => {
-                        let _ = peer.send_control(&ControlMessage::ScreenInfo { width, height }).await;
+                        control_open = true;
+                        if let Some((width, height)) = screen {
+                            let _ = peer.send_control(&ControlMessage::ScreenInfo { width, height }).await;
+                        }
                     }
                     PeerEvent::ControlClosed => break "control channel closed".to_string(),
                     PeerEvent::Control(ControlMessage::RequestKeyframe) => {

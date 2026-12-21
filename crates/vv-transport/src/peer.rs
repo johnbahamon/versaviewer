@@ -6,9 +6,18 @@
 //! * [`Role::Agent`] — answerer. Sends the H.264 screen track and accepts the
 //!   viewer's DataChannel.
 //!
-//! Phase 0 uses non-trickle ICE: each side waits for candidate gathering to
-//! finish and ships one complete SDP through signaling. Trickle ICE (faster
-//! setup) is a Phase 1 item.
+//! ICE candidates travel in two ways. Those gathered within
+//! [`TransportConfig::gather_wait`] are part of the offer/answer; the ones
+//! that take longer (a slow or unreachable STUN/TURN server) are reported
+//! afterwards as [`PeerEvent::LocalCandidate`] (trickle ICE). The caller
+//! relays those through signaling, after the SDP, and feeds the other side's
+//! into [`Peer::add_remote_candidate`].
+//!
+//! Why not trickle everything: on a fast path the first connectivity check
+//! then arrives before the candidate it comes from has been signaled. The
+//! ICE agent takes it for a peer-reflexive candidate and holds back
+//! nomination for a full second. Why not wait for all of them, as Phase 0
+//! did: one unreachable server delayed every session by seconds.
 
 use crate::video::{Assembled, FrameAssembler};
 use crate::{TransportConfig, video};
@@ -21,6 +30,8 @@ use rtc::rtp_transceiver::rtp_sender::{
     RtpCodecKind,
 };
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, mpsc, watch};
 use vv_protocol::CONTROL_CHANNEL_LABEL;
@@ -32,9 +43,9 @@ use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_remote::{TrackRemote, TrackRemoteEvent};
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-    RTCConfigurationBuilder, RTCIceGatheringState, RTCIceServer, RTCIceTransportPolicy,
-    RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription, Registry,
-    register_default_interceptors,
+    RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState, RTCIceServer,
+    RTCIceTransportPolicy, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+    RTCSessionDescription, Registry, register_default_interceptors,
 };
 use webrtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit, RtpSender};
 use webrtc::runtime::TokioRuntime;
@@ -42,7 +53,9 @@ use webrtc::runtime::TokioRuntime;
 /// H.264 Constrained Baseline, packetization-mode 1 — universally supported.
 const H264_FMTP: &str = "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 const H264_PAYLOAD_TYPE: u8 = 102;
-const GATHER_TIMEOUT: Duration = Duration::from_secs(4);
+/// Remote candidates held while the remote description is not applied yet.
+/// A peer gathers a handful per network interface; this only bounds memory.
+const MAX_PENDING_CANDIDATES: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -53,6 +66,10 @@ pub enum Role {
 #[derive(Debug)]
 pub enum PeerEvent {
     State(RTCPeerConnectionState),
+    /// A local ICE candidate (JSON `RTCIceCandidateInit`) that was gathered
+    /// too late for the local SDP: relay it to the other peer through
+    /// signaling, after that SDP.
+    LocalCandidate(String),
     ControlOpen,
     Control(ControlMessage),
     ControlClosed,
@@ -67,7 +84,12 @@ type ControlSlot = Arc<Mutex<Option<Arc<dyn DataChannel>>>>;
 #[derive(Clone)]
 struct Handler {
     events: mpsc::UnboundedSender<PeerEvent>,
+    /// Types of the local candidates gathered so far (host, srflx, relay).
+    local_kinds: Arc<StdMutex<Vec<String>>>,
     gathered: watch::Sender<bool>,
+    /// Set once the local SDP has been handed out: from then on candidates
+    /// are reported as events instead of being left for the SDP.
+    trickling: Arc<AtomicBool>,
     control: ControlSlot,
 }
 
@@ -75,11 +97,30 @@ struct Handler {
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
         tracing::debug!("local ICE candidate: {}", event.candidate);
+        self.local_kinds
+            .lock()
+            .expect("candidate kinds poisoned")
+            .push(event.candidate.typ.to_string());
+        if !self.trickling.load(Ordering::SeqCst) {
+            return; // early enough to be in the SDP
+        }
+        match event.candidate.to_json().map(|init| serde_json::to_string(&init)) {
+            Ok(Ok(json)) => {
+                let _ = self.events.send(PeerEvent::LocalCandidate(json));
+            }
+            Ok(Err(e)) => tracing::warn!("encoding local ICE candidate: {e}"),
+            Err(e) => tracing::warn!("encoding local ICE candidate: {e}"),
+        }
     }
 
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
         if state == RTCIceGatheringState::Complete {
             let _ = self.gathered.send(true);
+            // Shows whether the session can go P2P (host/srflx) or needs TURN (relay).
+            let mut kinds = self.local_kinds.lock().expect("candidate kinds poisoned").clone();
+            kinds.sort_unstable();
+            kinds.dedup();
+            tracing::info!("local ICE candidate types: {}", kinds.join(", "));
         }
     }
 
@@ -164,9 +205,14 @@ struct VideoOut {
 pub struct Peer {
     role: Role,
     pc: Arc<dyn PeerConnection>,
-    gathered: watch::Receiver<bool>,
     control: ControlSlot,
     video: Option<Mutex<VideoOut>>,
+    gather_wait: Duration,
+    gathered: watch::Receiver<bool>,
+    trickling: Arc<AtomicBool>,
+    /// `None` once the remote description is applied; until then, the remote
+    /// candidates that arrived early (the stack rejects them before that).
+    pending_remote: Option<Vec<RTCIceCandidateInit>>,
 }
 
 fn h264_codec() -> RTCRtpCodecParameters {
@@ -219,10 +265,15 @@ impl Peer {
 
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         let (gathered_tx, gathered_rx) = watch::channel(false);
+        // With no wait every candidate is trickled, including those gathered
+        // before the SDP is read (which then carries them as well).
+        let trickling = Arc::new(AtomicBool::new(config.gather_wait.is_zero()));
         let control: ControlSlot = Arc::new(Mutex::new(None));
         let handler = Arc::new(Handler {
             events: events_tx.clone(),
+            local_kinds: Arc::default(),
             gathered: gathered_tx,
+            trickling: trickling.clone(),
             control: control.clone(),
         });
 
@@ -278,25 +329,52 @@ impl Peer {
             }
         }
 
-        Ok((Self { role, pc, gathered: gathered_rx, control, video }, events_rx))
+        let peer = Self {
+            role,
+            pc,
+            control,
+            video,
+            gather_wait: config.gather_wait,
+            gathered: gathered_rx,
+            trickling,
+            pending_remote: Some(Vec::new()),
+        };
+        Ok((peer, events_rx))
     }
 
-    async fn wait_gathering(&mut self) {
-        let wait = self.gathered.wait_for(|done| *done);
-        if tokio::time::timeout(GATHER_TIMEOUT, wait).await.is_err() {
-            tracing::warn!("ICE gathering timed out; sending candidates gathered so far");
-        }
-    }
-
+    /// The local description with the candidates gathered within
+    /// `gather_wait`. Later ones follow as [`PeerEvent::LocalCandidate`].
     async fn local_sdp(&mut self) -> Result<String> {
-        self.wait_gathering().await;
+        let wait = self.gathered.wait_for(|done| *done);
+        if tokio::time::timeout(self.gather_wait, wait).await.is_err() {
+            tracing::debug!("ICE gathering still running; later candidates will be trickled");
+        }
+        // Switch to trickling *before* taking the snapshot: a candidate that
+        // lands in between is then sent twice (harmless, the remote agent
+        // ignores duplicates) rather than not at all.
+        self.trickling.store(true, Ordering::SeqCst);
         let desc = self
             .pc
             .local_description()
             .await
             .ok_or_else(|| anyhow!("no local description"))?;
-        log_candidates("local", &desc.sdp);
         Ok(serde_json::to_string(&desc)?)
+    }
+
+    async fn apply_remote_description(&mut self, desc: RTCSessionDescription) -> Result<()> {
+        self.pc.set_remote_description(desc).await?;
+        for candidate in self.pending_remote.take().unwrap_or_default() {
+            self.apply_remote_candidate(candidate).await;
+        }
+        Ok(())
+    }
+
+    /// One bad candidate must not end the session: others may still work.
+    async fn apply_remote_candidate(&self, candidate: RTCIceCandidateInit) {
+        tracing::debug!("remote ICE candidate: {}", candidate.candidate);
+        if let Err(e) = self.pc.add_ice_candidate(candidate).await {
+            tracing::warn!("remote ICE candidate rejected: {e}");
+        }
     }
 
     /// Viewer: creates the SDP offer (JSON-encoded `RTCSessionDescription`).
@@ -311,9 +389,7 @@ impl Peer {
     pub async fn accept_answer(&mut self, sdp_json: &str) -> Result<()> {
         let answer: RTCSessionDescription =
             serde_json::from_str(sdp_json).context("parsing SDP answer")?;
-        log_candidates("remote", &answer.sdp);
-        self.pc.set_remote_description(answer).await?;
-        Ok(())
+        self.apply_remote_description(answer).await
     }
 
     /// Agent: applies the viewer's offer and returns the answer.
@@ -321,11 +397,29 @@ impl Peer {
         anyhow::ensure!(self.role == Role::Agent, "only the agent answers offers");
         let offer: RTCSessionDescription =
             serde_json::from_str(sdp_json).context("parsing SDP offer")?;
-        log_candidates("remote", &offer.sdp);
-        self.pc.set_remote_description(offer).await?;
+        self.apply_remote_description(offer).await?;
         let answer = self.pc.create_answer(None).await?;
         self.pc.set_local_description(answer).await?;
         self.local_sdp().await
+    }
+
+    /// Adds a candidate relayed from the other peer (the JSON carried by its
+    /// [`PeerEvent::LocalCandidate`]). Safe to call before the remote
+    /// description is known: the candidate is kept until then.
+    pub async fn add_remote_candidate(&mut self, candidate_json: &str) -> Result<()> {
+        let candidate: RTCIceCandidateInit =
+            serde_json::from_str(candidate_json).context("parsing ICE candidate")?;
+        match &mut self.pending_remote {
+            Some(pending) => {
+                anyhow::ensure!(
+                    pending.len() < MAX_PENDING_CANDIDATES,
+                    "too many ICE candidates before the session description"
+                );
+                pending.push(candidate);
+            }
+            None => self.apply_remote_candidate(candidate).await,
+        }
+        Ok(())
     }
 
     /// Sends a control message on the DataChannel (dropped if not open yet).
@@ -375,19 +469,6 @@ impl Peer {
             tracing::debug!("closing peer connection: {e}");
         }
     }
-}
-
-/// Logs which candidate types are on offer — handy to see whether a session
-/// can go P2P (host/srflx) or will need TURN (relay).
-fn log_candidates(side: &str, sdp: &str) {
-    let mut kinds: Vec<&str> = sdp
-        .lines()
-        .filter(|l| l.starts_with("a=candidate:"))
-        .filter_map(|l| l.split_whitespace().skip_while(|t| *t != "typ").nth(1))
-        .collect();
-    kinds.sort_unstable();
-    kinds.dedup();
-    tracing::info!("{side} ICE candidate types: {}", kinds.join(", "));
 }
 
 // Keep the helper reachable for engine-level tests.

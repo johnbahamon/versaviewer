@@ -17,8 +17,8 @@ flowchart LR
   end
   SIG["Señalización<br/>Node + ws"]
   TURN["coturn (TURN)"]
-  VE <-- "WebSocket: connect / SDP" --> SIG
-  AE <-- "WebSocket: register / SDP" --> SIG
+  VE <-- "WebSocket: connect / SDP / candidatos ICE" --> SIG
+  AE <-- "WebSocket: register / SDP / candidatos ICE" --> SIG
   VE <== "WebRTC P2P: vídeo H.264 + DataChannel control (DTLS)" ==> AE
   VE -. "fallback relay" .- TURN -. "fallback relay" .- AE
 ```
@@ -51,11 +51,11 @@ flowchart TB
 | `vv-codec` | Conversión I420 multihilo con reducción por área + H.264 Annex-B | OpenH264 SW, máx. 1920×1200 | Media Foundation/NVENC/QSV, VideoToolbox |
 | `vv-gpu` | Tubería GPU Windows: escalado D3D11 + H.264 por hardware (Media Foundation) | ✅ (pendiente de validar en HW real) | Decodificación HW en el viewer, cursor, multi-monitor |
 | `vv-input` | Inyección de input con teclas físicas (W3C `code`) | SendInput (Win), enigo (otros) | Multi-monitor, SAS vía servicio |
-| `vv-transport` | WebRTC (webrtc-rs 0.21), reensamblado RTP, cliente WS | ✅ | Trickle ICE, jitter buffer, BWE → bitrate |
-| `vv-engine` | Orquestación agente/viewer, OTP, rate limit, consentimiento | ✅ | Reconexión, FFI para Flutter |
-| `services/signaling` | Presencia + broker de sesiones + relay SDP | Node `ws` | NestJS + Redis + JWT + auditoría |
+| `vv-transport` | WebRTC (webrtc-rs 0.21), ICE con trickle (ADR-0008), reensamblado RTP, cliente WS con keep-alive | ✅ | Jitter buffer, BWE → bitrate |
+| `vv-engine` | Orquestación agente/viewer, OTP, rate limit, consentimiento, reconexión del agente a la señalización | ✅ | Reconexión de sesiones, FFI para Flutter |
+| `services/signaling` | Presencia + broker de sesiones + relay de SDP y candidatos ICE | Node `ws` | NestJS + Redis + JWT + auditoría |
 
-## 3. Secuencia de conexión (Fase 0)
+## 3. Secuencia de conexión
 
 ```mermaid
 sequenceDiagram
@@ -72,13 +72,14 @@ sequenceDiagram
   U-->>A: Sí
   A->>S: accept
   S-->>V: accepted
-  V->>V: crear PeerConnection, recolectar ICE
-  V->>S: sdp (offer)
+  V->>V: crear PeerConnection, recolectar ICE (máx. 300 ms)
+  V->>S: sdp (offer + candidatos ya recolectados)
   S->>A: sdp (offer)
   A->>A: crear PeerConnection + track H.264
-  A->>S: sdp (answer)
+  A->>S: sdp (answer + candidatos ya recolectados)
   S->>V: sdp (answer)
   V-->>A: ICE checks → DTLS (P2P o TURN)
+  Note over V,A: candidatos tardíos: candidate (trickle), en ambos sentidos
   A->>V: RTP H.264 (vídeo)
   V->>A: DataChannel "control": request_keyframe, mouse/teclado
   V->>A: bye
@@ -90,10 +91,16 @@ Correspondencia con el flujo del blueprint §5: los pasos 1–2 (autenticación 
 usuario y permisos) y 6 (credenciales temporales emitidas por backend) se
 sustituyen en la Fase 0 por el OTP generado por el agente; llegan en la Fase 2.
 
+El agente se mantiene registrado: si la señalización no responde o la conexión
+cae, reintenta con espera creciente (1–30 s) con el mismo ID y contraseña. Una
+sesión ya establecida no depende de la señalización y continúa (ADR-0008).
+
 ## 4. Protocolo
 
 - **Señalización** (`crates/vv-protocol/src/signal.rs`, espejo en
   `services/signaling/src/protocol.ts`): JSON con etiqueta `type` en snake_case.
+  Versión 2 (añade `candidate`); el servidor rechaza a los clientes de otra
+  versión.
 - **Control** (DataChannel `control`, fiable y ordenado,
   `crates/vv-protocol/src/control.rs`):
   - Coordenadas **normalizadas** `[0,1]` → independientes de resolución y DPI.
@@ -138,7 +145,7 @@ permisos del SO (blueprint §6).
 | Fase | Contenido |
 |---|---|
 | **0** ✅ | Prueba de viabilidad: agente Windows, viewer Mac, P2P/TURN, control |
-| 1 (en curso) | Rendimiento: ✅ DXGI, ✅ escalado en GPU + encoder HW (ADR-0007), ✅ captura/codificación en paralelo; pendiente: decodificación HW en el viewer, trickle ICE, jitter buffer, adaptación de bitrate, reconexión del agente, icono de bandeja |
+| 1 (en curso) | Rendimiento: ✅ DXGI, ✅ escalado en GPU + encoder HW (ADR-0007), ✅ captura/codificación en paralelo, ✅ trickle ICE y ✅ reconexión del agente (ADR-0008); pendiente: validar la tubería GPU en hardware real, decodificación HW en el viewer, jitter buffer, adaptación de bitrate, icono de bandeja |
 | 2 | Backend NestJS (auth OIDC, dispositivos, sesiones, TURN REST credentials), `wss://`, agente como servicio de Windows (UAC, Ctrl+Alt+Supr) |
 | 3 | Portapapeles, multi-monitor, reconexión automática |
 | 4+ | Transferencia de archivos, agentes macOS/Linux, móviles, gestión empresarial (orden del blueprint §8) |
