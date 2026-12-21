@@ -37,6 +37,7 @@ fn config(url: String) -> AgentConfig {
         display: None,
         consent: ConsentPolicy::Unattended { password: "a-long-password".into() },
         video: VideoOptions::default(),
+        clipboard: None,
     }
 }
 

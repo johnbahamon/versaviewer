@@ -4,13 +4,17 @@
 //!   explicit consent, screen streaming and input injection.
 //! * [`viewer`] — the controlling side: connection, decoding and input
 //!   forwarding. A UI plugs in through a callback + an input channel.
+//! * [`clipboard`] — text clipboard sharing between the two.
 //!
 //! Apps (CLI today, Flutter later via FFI) must contain no session logic.
 
 pub mod agent;
+pub mod clipboard;
 pub mod credentials;
 pub mod viewer;
 
+pub use clipboard::{ClipboardSource, system_clipboard};
+pub use vv_clipboard::Clipboard;
 pub use vv_codec::{DecodedFrame, EncoderSettings};
 pub use vv_gpu::EncoderChoice;
 pub use vv_protocol::control::{ControlMessage, MouseButton};

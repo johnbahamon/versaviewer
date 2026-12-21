@@ -105,6 +105,19 @@ Controles:
 - Cerrar la ventana termina la sesión. En el PC, cerrar la consola o pulsar
   Ctrl+C también la termina.
 
+### Copiar y pegar entre los dos equipos
+
+El texto del portapapeles se comparte en los dos sentidos:
+
+- **Del Mac al PC:** copia en el Mac, haz clic en la ventana del viewer (al
+  recibir el foco envía lo copiado) y pega en el PC con Cmd+V.
+- **Del PC al Mac:** copia dentro de la sesión (Cmd+C) y pega en cualquier
+  aplicación del Mac.
+
+Solo texto, hasta unos 60 KB. El agente comparte únicamente lo que se copie
+**durante** la sesión; lo que hubiera antes en el portapapeles del PC no se
+envía. Para desactivarlo, arranca el agente o el viewer con `--no-clipboard`.
+
 ## 5. Probar el fallback por TURN (criterio MVP #8)
 
 ```sh
@@ -180,7 +193,8 @@ Opciones para diagnosticar:
   Ctrl+Alt+Supr: requiere el agente como **servicio de Windows** (Fase 2).
 - La conexión se establece en ~0,3 s en LAN; si el servidor STUN/TURN no
   responde, ~0,3 s más por lado en lugar de los 4 s de antes (ADR-0008).
-- Sin audio, portapapeles ni transferencia de archivos (fases 6–7).
+- El portapapeles solo comparte texto (sin imágenes ni archivos).
+- Sin audio ni transferencia de archivos (fases 6–7).
 - La señalización usa `ws://` sin TLS: **solo para LAN de pruebas**. El SDP
   incluye las huellas DTLS, así que un atacante en la red podría hacer MITM de
   la señalización. La Fase 2 añade `wss://` y autenticación.

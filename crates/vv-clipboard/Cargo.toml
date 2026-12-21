@@ -1,0 +1,18 @@
+[package]
+name = "vv-clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1.0.104"
+# Text only: the default "image-data" feature would pull in an image codec.
+arboard = { version = "3.7.0", default-features = false }
+tracing = "0.1.44"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_DataExchange"] }
+
+[dev-dependencies]
+serde_json = "1.0.154"

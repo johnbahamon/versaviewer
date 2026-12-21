@@ -33,6 +33,9 @@ pub enum ControlMessage {
     RequestKeyframe,
     /// Remote screen description, sent by the agent when the channel opens.
     ScreenInfo { width: u32, height: u32 },
+    /// Text copied on the sender's side, for the receiver's clipboard. Line
+    /// endings are `\n`; the receiver converts them to its own convention.
+    Clipboard { text: String },
     /// Either side ends the session gracefully.
     Bye,
 }
@@ -45,6 +48,14 @@ mod tests {
     fn key_message_format() {
         let msg = ControlMessage::Key { code: "KeyA".into(), down: true };
         assert_eq!(crate::encode(&msg).unwrap(), r#"{"type":"key","code":"KeyA","down":true}"#);
+    }
+
+    #[test]
+    fn clipboard_message_format() {
+        let msg = ControlMessage::Clipboard { text: "línea 1\nlínea \"2\"".into() };
+        let json = crate::encode(&msg).unwrap();
+        assert_eq!(json, r#"{"type":"clipboard","text":"línea 1\nlínea \"2\""}"#);
+        assert_eq!(crate::decode::<ControlMessage>(&json).unwrap(), msg);
     }
 
     #[test]

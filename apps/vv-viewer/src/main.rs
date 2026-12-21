@@ -52,6 +52,9 @@ struct Cli {
     /// Send the Mac Command key as Command/Windows key instead of Ctrl.
     #[arg(long)]
     raw_cmd: bool,
+    /// Do not share the clipboard (text) with the remote device.
+    #[arg(long)]
+    no_clipboard: bool,
 }
 
 #[derive(Debug)]
@@ -79,6 +82,7 @@ struct App {
     x_map: Vec<u32>,
     status: String,
     connected: bool,
+    focused: bool,
     pressed_keys: BTreeSet<String>,
     last_mouse: Option<(f32, f32)>,
     closing: Option<Instant>,
@@ -189,6 +193,9 @@ impl ApplicationHandler<UiEvent> for App {
                 self.connected = true;
                 self.status = "Conectado".into();
                 self.set_title();
+                if self.focused {
+                    self.handle.share_clipboard();
+                }
             }
             ViewerEvent::ScreenInfo { width, height } => {
                 tracing::info!("remote screen {width}x{height}");
@@ -254,7 +261,18 @@ impl ApplicationHandler<UiEvent> for App {
                     tracing::warn!("redraw failed: {e:#}");
                 }
             }
-            WindowEvent::Focused(false) => self.release_all_keys(),
+            WindowEvent::Focused(false) => {
+                self.focused = false;
+                self.release_all_keys();
+            }
+            // Turning to the session is when a paste on the remote side can
+            // follow, so this is when what was copied here is handed over.
+            WindowEvent::Focused(true) => {
+                self.focused = true;
+                if self.connected {
+                    self.handle.share_clipboard();
+                }
+            }
             WindowEvent::CursorMoved { position, .. } if self.connected => {
                 if let Some((x, y)) = self.normalize(position)
                     && self.last_mouse != Some((x, y)) {
@@ -353,6 +371,7 @@ fn main() -> Result<()> {
                 cli.turn_pass,
                 cli.relay_only,
             ),
+            clipboard: (!cli.no_clipboard).then(vv_engine::system_clipboard),
         },
         move |event| {
             let _ = proxy.send_event(UiEvent::Engine(event));
@@ -369,6 +388,7 @@ fn main() -> Result<()> {
         x_map: Vec::new(),
         status: "Iniciando...".into(),
         connected: false,
+        focused: false,
         pressed_keys: BTreeSet::new(),
         last_mouse: None,
         closing: None,

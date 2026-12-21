@@ -12,12 +12,16 @@
 //! * Only one session at a time. While it is active the app is told via
 //!   [`AgentEvent::SessionStarted`] so it can show a visible indicator.
 //! * Media and input are end-to-end encrypted by WebRTC (DTLS-SRTP/SCTP).
+//! * The clipboard is shared only if configured, and then only text copied
+//!   while the session lasts (see [`crate::clipboard`]). The consent request
+//!   says whether it is.
 //!
 //! Availability: the agent keeps itself registered. If the signaling server
 //! is unreachable or the connection drops it reconnects with backoff, under
 //! the same device ID and password. A session that is already running is not
 //! interrupted by that: it only needs signaling to start.
 
+use crate::clipboard::{self, ClipboardSource};
 use crate::credentials::{self, AttemptLimiter};
 use anyhow::{Result, anyhow};
 use std::sync::Arc;
@@ -48,6 +52,8 @@ pub enum ConsentPolicy {
 #[derive(Debug, Clone)]
 pub struct ConsentRequest {
     pub session_id: String,
+    /// The session would also share the clipboard (text), so say so.
+    pub shares_clipboard: bool,
 }
 
 /// Asks the local user whether to accept a session. Blocking; called on a
@@ -80,6 +86,8 @@ pub struct AgentConfig {
     pub display: Option<usize>,
     pub consent: ConsentPolicy,
     pub video: VideoOptions,
+    /// Clipboard to share with the viewer during a session; `None` shares none.
+    pub clipboard: Option<ClipboardSource>,
 }
 
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
@@ -274,7 +282,10 @@ pub async fn run_agent(
                                 ConsentPolicy::Prompt => {
                                     let prompt = prompt.clone();
                                     let tx = consent_tx.clone();
-                                    let request = ConsentRequest { session_id: session_id.clone() };
+                                    let request = ConsentRequest {
+                                        session_id: session_id.clone(),
+                                        shares_clipboard: config.clipboard.is_some(),
+                                    };
                                     tokio::task::spawn_blocking(move || {
                                         let accepted = prompt.ask(&request);
                                         let _ = tx.send((request.session_id, accepted));
@@ -445,6 +456,10 @@ async fn drive_session(
     let mut screen: Option<(u32, u32)> = None;
     let mut control_open = false;
     let mut frames_open = true;
+    // Started when the control channel opens: only from then on can a copy
+    // reach the viewer.
+    let mut shared_clipboard: Option<clipboard::Worker> = None;
+    let (copied_tx, mut copied_rx) = mpsc::unbounded_channel::<String>();
 
     let reason = loop {
         tokio::select! {
@@ -462,6 +477,11 @@ async fn drive_session(
             Some(candidate) = remote_candidates.recv() => {
                 if let Err(e) = peer.add_remote_candidate(&candidate).await {
                     tracing::warn!("remote ICE candidate ignored: {e:#}");
+                }
+            }
+            Some(text) = copied_rx.recv() => {
+                if let Err(e) = peer.send_control(&ControlMessage::Clipboard { text }).await {
+                    tracing::warn!("clipboard text not sent: {e:#}");
                 }
             }
             frame = frames_rx.recv(), if frames_open => {
@@ -502,12 +522,25 @@ async fn drive_session(
                         if let Some((width, height)) = screen {
                             let _ = peer.send_control(&ControlMessage::ScreenInfo { width, height }).await;
                         }
+                        if shared_clipboard.is_none()
+                            && let Some(source) = &config.clipboard
+                        {
+                            shared_clipboard = Some(clipboard::Worker::spawn(
+                                source.clone(),
+                                clipboard::Mode::Watch,
+                                copied_tx.clone(),
+                            ));
+                        }
                     }
                     PeerEvent::ControlClosed => break "control channel closed".to_string(),
                     PeerEvent::Control(ControlMessage::RequestKeyframe) => {
                         keyframe.store(true, Ordering::Relaxed);
                     }
                     PeerEvent::Control(ControlMessage::Bye) => break "ended by viewer".to_string(),
+                    PeerEvent::Control(ControlMessage::Clipboard { text }) => match &shared_clipboard {
+                        Some(clipboard) => clipboard.remote(text),
+                        None => tracing::debug!("clipboard text ignored: sharing is off"),
+                    },
                     PeerEvent::Control(msg) => {
                         if input_tx.send(msg).is_err() {
                             break "input thread stopped".to_string();
@@ -522,10 +555,14 @@ async fn drive_session(
     stop_capture.store(true, Ordering::Relaxed);
     drop(frames_rx);
     drop(input_tx); // input thread releases held keys and exits
+    let clipboard_thread = shared_clipboard.map(clipboard::Worker::stop);
     peer.close().await;
     let _ = tokio::task::spawn_blocking(move || {
         let _ = capture.join();
         let _ = input_thread.join();
+        if let Some(thread) = clipboard_thread {
+            let _ = thread.join();
+        }
     })
     .await;
     Ok(reason)

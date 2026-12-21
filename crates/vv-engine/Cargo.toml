@@ -12,6 +12,7 @@ getrandom = "0.4.3"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tracing = "0.1.44"
 vv-capture = { version = "0.1.0", path = "../vv-capture" }
+vv-clipboard = { version = "0.1.0", path = "../vv-clipboard" }
 vv-codec = { version = "0.1.0", path = "../vv-codec" }
 vv-gpu = { version = "0.1.0", path = "../vv-gpu" }
 vv-input = { version = "0.1.0", path = "../vv-input" }

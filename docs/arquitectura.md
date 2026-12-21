@@ -40,17 +40,19 @@ flowchart TB
   engine --> capture["vv-capture<br/>trait ScreenCapturer"]
   engine --> codec["vv-codec<br/>H.264 enc/dec"]
   engine --> input["vv-input<br/>trait InputInjector + keymap"]
+  engine --> clipboard["vv-clipboard<br/>trait Clipboard + sincronización"]
   transport --> protocol["vv-protocol<br/>mensajes signal + control"]
   input --> protocol
 ```
 
 | Crate | Responsabilidad | Fase 0 | Siguiente paso |
 |---|---|---|---|
-| `vv-protocol` | Mensajes JSON de señalización y de control (versión 1) | ✅ | Versionado/negociación de capacidades |
+| `vv-protocol` | Mensajes JSON de señalización y de control (versión 2) | ✅ | Versionado/negociación de capacidades |
 | `vv-capture` | Captura de pantalla por cambios | DXGI Desktop Duplication (Windows), `xcap` (resto / respaldo) | Dirty rects, cursor, multi-monitor |
 | `vv-codec` | Conversión I420 multihilo con reducción por área + H.264 Annex-B | OpenH264 SW, máx. 1920×1200 | Media Foundation/NVENC/QSV, VideoToolbox |
 | `vv-gpu` | Tubería GPU Windows: escalado D3D11 + H.264 por hardware (Media Foundation) | ✅ (pendiente de validar en HW real) | Decodificación HW en el viewer, cursor, multi-monitor |
 | `vv-input` | Inyección de input con teclas físicas (W3C `code`) | SendInput (Win), enigo (otros) | Multi-monitor, SAS vía servicio |
+| `vv-clipboard` | Portapapeles de texto del SO y lógica de qué se comparte (ADR-0009) | `arboard`; contador de cambios en Windows | Imágenes y archivos (transferencia al pegar) |
 | `vv-transport` | WebRTC (webrtc-rs 0.21), ICE con trickle (ADR-0008), reensamblado RTP, cliente WS con keep-alive | ✅ | Jitter buffer, BWE → bitrate |
 | `vv-engine` | Orquestación agente/viewer, OTP, rate limit, consentimiento, reconexión del agente a la señalización | ✅ | Reconexión de sesiones, FFI para Flutter |
 | `services/signaling` | Presencia + broker de sesiones + relay de SDP y candidatos ICE | Node `ws` | NestJS + Redis + JWT + auditoría |
@@ -82,6 +84,7 @@ sequenceDiagram
   Note over V,A: candidatos tardíos: candidate (trickle), en ambos sentidos
   A->>V: RTP H.264 (vídeo)
   V->>A: DataChannel "control": request_keyframe, mouse/teclado
+  Note over V,A: clipboard (texto) en ambos sentidos por el mismo canal
   V->>A: bye
   A->>S: hangup
   A->>A: soltar teclas pulsadas, rotar OTP
@@ -107,6 +110,8 @@ sesión ya establecida no depende de la señalización y continúa (ADR-0008).
   - Teclas por **posición física** (W3C `KeyboardEvent.code`); la distribución
     del teclado remoto decide el carácter.
   - `request_keyframe` cuando el viewer detecta pérdida de paquetes.
+  - `clipboard { text }` en ambos sentidos: texto con saltos `\n`, máx.
+    60 000 bytes codificado (ADR-0009).
 - **Vídeo**: H.264 Constrained Baseline (`42e01f`, packetization-mode 1) sobre
   RTP; el viewer reensambla por marker bit y descarta hasta el próximo IDR al
   detectar huecos de secuencia.
@@ -132,6 +137,7 @@ sesión ya establecida no depende de la señalización y continúa (ADR-0008).
 | Indicador visible de sesión | ✅ Título de consola + banner (Fase 1: icono de bandeja + borde) |
 | Validación de mensajes | ✅ Esquema estricto en el servidor; solo los miembros de una sesión pueden enviarle SDP |
 | Liberación de input al terminar | ✅ `release_all` al cerrar la sesión o perder el foco |
+| Portapapeles | ✅ Solo texto y solo lo copiado durante la sesión (agente) o al enfocar la ventana (viewer); avisado en el consentimiento; `--no-clipboard` lo desactiva |
 | Autenticación mutua de dispositivos | ⏳ Fase 2: par de claves por dispositivo |
 | RBAC, auditoría, MFA, OIDC | ⏳ Fase 2 / Fase 11 |
 | Señalización TLS | ⏳ Fase 2 (`wss://`) — hoy solo para LAN de pruebas |
@@ -147,5 +153,5 @@ permisos del SO (blueprint §6).
 | **0** ✅ | Prueba de viabilidad: agente Windows, viewer Mac, P2P/TURN, control |
 | 1 (en curso) | Rendimiento: ✅ DXGI, ✅ escalado en GPU + encoder HW (ADR-0007), ✅ captura/codificación en paralelo, ✅ trickle ICE y ✅ reconexión del agente (ADR-0008); pendiente: validar la tubería GPU en hardware real, decodificación HW en el viewer, jitter buffer, adaptación de bitrate, icono de bandeja |
 | 2 | Backend NestJS (auth OIDC, dispositivos, sesiones, TURN REST credentials), `wss://`, agente como servicio de Windows (UAC, Ctrl+Alt+Supr) |
-| 3 | Portapapeles, multi-monitor, reconexión automática |
+| 3 | ✅ Portapapeles de texto (ADR-0009, adelantado); pendiente: multi-monitor, reconexión automática de sesiones |
 | 4+ | Transferencia de archivos, agentes macOS/Linux, móviles, gestión empresarial (orden del blueprint §8) |

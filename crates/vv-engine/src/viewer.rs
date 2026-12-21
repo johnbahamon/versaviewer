@@ -5,6 +5,7 @@
 //! engine threads — the UI must hop to its own thread, e.g. via an event-loop
 //! proxy) and sends input through [`ViewerHandle`].
 
+use crate::clipboard::{self, ClipboardSource};
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use std::sync::Arc;
@@ -25,6 +26,8 @@ pub struct ViewerConfig {
     pub device_id: String,
     pub password: String,
     pub transport: TransportConfig,
+    /// Clipboard to share with the remote device; `None` shares none.
+    pub clipboard: Option<ClipboardSource>,
 }
 
 #[derive(Debug)]
@@ -36,20 +39,35 @@ pub enum ViewerEvent {
     Ended(String),
 }
 
+/// What the UI asks of the session.
+enum Command {
+    /// Input/control message for the remote agent.
+    Control(ControlMessage),
+    ShareClipboard,
+}
+
 /// Handle for the UI to send input and end the session.
 #[derive(Clone)]
 pub struct ViewerHandle {
-    input: mpsc::UnboundedSender<ControlMessage>,
+    commands: mpsc::UnboundedSender<Command>,
 }
 
 impl ViewerHandle {
     /// Queues an input/control message for the remote agent.
     pub fn send(&self, msg: ControlMessage) {
-        let _ = self.input.send(msg);
+        let _ = self.commands.send(Command::Control(msg));
+    }
+
+    /// Sends the local clipboard text to the remote device if it changed
+    /// since the last time. Call it when the user turns to the session
+    /// (the window gets the focus): that is when a paste there can follow.
+    /// Does nothing when the session shares no clipboard.
+    pub fn share_clipboard(&self) {
+        let _ = self.commands.send(Command::ShareClipboard);
     }
 
     pub fn disconnect(&self) {
-        let _ = self.input.send(ControlMessage::Bye);
+        self.send(ControlMessage::Bye);
     }
 }
 
@@ -62,21 +80,21 @@ pub fn start_viewer(
     on_event: impl Fn(ViewerEvent) + Send + Sync + 'static,
 ) -> ViewerHandle {
     let sink: Sink = Arc::new(on_event);
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     runtime.spawn(async move {
-        let reason = match run(config, sink.clone(), input_rx).await {
+        let reason = match run(config, sink.clone(), commands_rx).await {
             Ok(reason) => reason,
             Err(e) => format!("{e:#}"),
         };
         sink(ViewerEvent::Ended(reason));
     });
-    ViewerHandle { input: input_tx }
+    ViewerHandle { commands: commands_tx }
 }
 
 async fn run(
     config: ViewerConfig,
     sink: Sink,
-    mut input: mpsc::UnboundedReceiver<ControlMessage>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
 ) -> Result<String> {
     sink(ViewerEvent::Status(format!("Conectando a {}...", config.signaling_url)));
     let mut signaling = SignalingClient::connect(&config.signaling_url).await?;
@@ -103,7 +121,16 @@ async fn run(
 
     sink(ViewerEvent::Status("Negociando conexión WebRTC...".into()));
     let (mut peer, events) = Peer::new(Role::Viewer, &config.transport).await?;
-    let result = run_session(&mut peer, events, &mut signaling, &session_id, &sink, &mut input).await;
+    let result = run_session(
+        &mut peer,
+        events,
+        &mut signaling,
+        &session_id,
+        &sink,
+        &mut commands,
+        config.clipboard.as_ref(),
+    )
+    .await;
 
     let _ = signaling.send(ClientMessage::Hangup { session_id });
     peer.close().await;
@@ -119,7 +146,8 @@ async fn run_session(
     signaling: &mut SignalingClient,
     session_id: &str,
     sink: &Sink,
-    input: &mut mpsc::UnboundedReceiver<ControlMessage>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    clipboard_source: Option<&ClipboardSource>,
 ) -> Result<String> {
     // Trickle ICE: the offer goes out right away and the candidates follow
     // (`PeerEvent::LocalCandidate`), so the loop below starts before the
@@ -131,6 +159,11 @@ async fn run_session(
     let mut last_keyframe_request = Instant::now() - KEYFRAME_REQUEST_MIN_INTERVAL;
     let mut answered = false;
     let mut signaling_open = true;
+    // Started when the control channel opens. A request to share that comes
+    // before that (the window is focused while connecting) is kept for then.
+    let mut shared_clipboard: Option<clipboard::Worker> = None;
+    let mut share_when_open = false;
+    let (copied_tx, mut copied_rx) = mpsc::unbounded_channel::<String>();
 
     let reason = loop {
         tokio::select! {
@@ -155,12 +188,29 @@ async fn run_session(
                     PeerEvent::State(_) => {}
                     PeerEvent::ControlOpen => {
                         let _ = peer.send_control(&ControlMessage::RequestKeyframe).await;
+                        if shared_clipboard.is_none()
+                            && let Some(source) = clipboard_source
+                        {
+                            let worker = clipboard::Worker::spawn(
+                                source.clone(),
+                                clipboard::Mode::OnDemand,
+                                copied_tx.clone(),
+                            );
+                            if std::mem::take(&mut share_when_open) {
+                                worker.share_local();
+                            }
+                            shared_clipboard = Some(worker);
+                        }
                     }
                     PeerEvent::ControlClosed => break "el canal de control se cerró".to_string(),
                     PeerEvent::Control(ControlMessage::ScreenInfo { width, height }) => {
                         sink(ViewerEvent::ScreenInfo { width, height });
                     }
                     PeerEvent::Control(ControlMessage::Bye) => break "sesión finalizada por el equipo remoto".to_string(),
+                    PeerEvent::Control(ControlMessage::Clipboard { text }) => match &shared_clipboard {
+                        Some(clipboard) => clipboard.remote(text),
+                        None => tracing::debug!("clipboard text ignored: sharing is off"),
+                    },
                     PeerEvent::Control(_) => {}
                     PeerEvent::VideoFrame(au) => {
                         if decoder.send(au).is_err() {
@@ -175,17 +225,26 @@ async fn run_session(
                     }
                 }
             }
-            msg = input.recv() => {
-                match msg {
-                    None | Some(ControlMessage::Bye) => {
+            command = commands.recv() => {
+                match command {
+                    None | Some(Command::Control(ControlMessage::Bye)) => {
                         let _ = peer.send_control(&ControlMessage::Bye).await;
                         break "sesión finalizada".to_string();
                     }
-                    Some(msg) => {
+                    Some(Command::Control(msg)) => {
                         if let Err(e) = peer.send_control(&msg).await {
                             tracing::debug!("control send failed: {e}");
                         }
                     }
+                    Some(Command::ShareClipboard) => match &shared_clipboard {
+                        Some(clipboard) => clipboard.share_local(),
+                        None => share_when_open = clipboard_source.is_some(),
+                    },
+                }
+            }
+            Some(text) = copied_rx.recv() => {
+                if let Err(e) = peer.send_control(&ControlMessage::Clipboard { text }).await {
+                    tracing::warn!("clipboard text not sent: {e:#}");
                 }
             }
             msg = signaling.recv(), if signaling_open => {
@@ -216,6 +275,10 @@ async fn run_session(
             }
         }
     };
+    if let Some(clipboard) = shared_clipboard {
+        // Not joined: it ends by itself, at most one clipboard call later.
+        drop(clipboard.stop());
+    }
     Ok(reason)
 }
 

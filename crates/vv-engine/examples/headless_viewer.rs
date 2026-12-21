@@ -4,11 +4,31 @@
 //! cargo run -p vv-engine --example headless_viewer -- ws://127.0.0.1:8080 <ID> <PASSWORD> [secs]
 //!
 //! Silent unless `RUST_LOG` is set (e.g. `RUST_LOG=info,rtc_ice=debug`).
+//!
+//! With `VV_SMOKE_CLIPBOARD=<text>` it also exercises clipboard sharing, on an
+//! in-memory clipboard of its own: `<text>` is shared with the agent once
+//! connected, and whatever the agent shares is printed as
+//! `clipboard from agent: ...`.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vv_engine::viewer::{ViewerConfig, ViewerEvent, start_viewer};
-use vv_engine::{ControlMessage, TransportConfig};
+use vv_engine::{Clipboard, ClipboardSource, ControlMessage, TransportConfig};
+
+/// Stands in for the OS clipboard, which belongs to whoever is at the machine.
+struct SmokeClipboard(Option<String>);
+
+impl Clipboard for SmokeClipboard {
+    fn get_text(&mut self) -> anyhow::Result<Option<String>> {
+        Ok(self.0.clone())
+    }
+
+    fn set_text(&mut self, text: &str) -> anyhow::Result<()> {
+        println!("clipboard from agent: {text}");
+        self.0 = Some(text.to_owned());
+        Ok(())
+    }
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -23,6 +43,9 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("usage: headless_viewer <ws-url> <device-id> <password> [secs]");
     };
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(5);
+    let clipboard = std::env::var("VV_SMOKE_CLIPBOARD").ok().map(|text| -> ClipboardSource {
+        Arc::new(move || Ok(Box::new(SmokeClipboard(Some(text.clone())))))
+    });
 
     #[derive(Default)]
     struct Stats {
@@ -41,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
             device_id: id,
             password,
             transport: TransportConfig { ice_servers: vec![], ..Default::default() },
+            clipboard,
         },
         move |e| {
             let mut s = s.lock().unwrap();
@@ -62,6 +86,9 @@ async fn main() -> anyhow::Result<()> {
             }
         },
     );
+
+    // Kept by the engine until the control channel is open.
+    handle.share_clipboard();
 
     let deadline = Instant::now() + Duration::from_secs(secs + 30);
     loop {

@@ -66,6 +66,9 @@ struct Cli {
     /// Disable the GPU pipeline (capture + scale + encode on the CPU, as in Phase 0).
     #[arg(long)]
     no_gpu: bool,
+    /// Do not share the clipboard (text copied during a session) with the viewer.
+    #[arg(long)]
+    no_clipboard: bool,
 }
 
 struct LocalConsent;
@@ -76,18 +79,30 @@ impl ConsentPrompt for LocalConsent {
     }
 }
 
+/// What the session would also share, for the consent prompt.
+fn clipboard_notice(request: &ConsentRequest) -> &'static str {
+    if request.shares_clipboard {
+        "También recibirá el texto que usted copie durante la sesión (portapapeles)."
+    } else {
+        ""
+    }
+}
+
 #[cfg(windows)]
-fn ask_consent(_request: &ConsentRequest) -> bool {
+fn ask_consent(request: &ConsentRequest) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO,
         MessageBoxW,
     };
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let text = wide(
+    let notice = clipboard_notice(request);
+    let text = wide(&format!(
         "Un técnico solicita acceso remoto a este equipo.\n\n\
-         Podrá VER su pantalla y CONTROLAR el mouse y el teclado.\n\n\
+         Podrá VER su pantalla y CONTROLAR el mouse y el teclado.\n\
+         {notice}{}\n\
          ¿Desea permitir la conexión?",
-    );
+        if notice.is_empty() { "" } else { "\n" }
+    ));
     let title = wide("VersaViewer — Solicitud de acceso remoto");
     // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
     let result = unsafe {
@@ -102,11 +117,13 @@ fn ask_consent(_request: &ConsentRequest) -> bool {
 }
 
 #[cfg(not(windows))]
-fn ask_consent(_request: &ConsentRequest) -> bool {
-    print!(
-        "\n>>> Un técnico solicita acceso remoto (ver pantalla y controlar mouse/teclado).\n\
-         >>> ¿Permitir? [s/N]: "
-    );
+fn ask_consent(request: &ConsentRequest) -> bool {
+    println!("\n>>> Un técnico solicita acceso remoto (ver pantalla y controlar mouse/teclado).");
+    let notice = clipboard_notice(request);
+    if !notice.is_empty() {
+        println!(">>> {notice}");
+    }
+    print!(">>> ¿Permitir? [s/N]: ");
     let _ = std::io::stdout().flush();
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
@@ -231,6 +248,7 @@ async fn main() -> Result<()> {
         },
         display: cli.display,
         video: vv_engine::agent::VideoOptions { gpu: !cli.no_gpu, encoder: cli.encoder },
+        clipboard: (!cli.no_clipboard).then(vv_engine::system_clipboard),
         consent: match cli.unattended_password {
             Some(password) => ConsentPolicy::Unattended { password },
             None => ConsentPolicy::Prompt,
