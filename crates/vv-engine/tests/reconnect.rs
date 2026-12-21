@@ -13,6 +13,7 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use vv_engine::agent::{
     AgentConfig, AgentEvent, ConsentPolicy, ConsentPrompt, ConsentRequest, VideoOptions, run_agent,
+    run_agent_until,
 };
 use vv_engine::{EncoderSettings, TransportConfig};
 use vv_protocol::signal::{ClientMessage, ServerMessage};
@@ -142,4 +143,55 @@ async fn an_unusable_url_is_an_error_instead_of_an_endless_retry() {
     let run = run_agent(config("http://127.0.0.1:1".into()), Arc::new(NeverAsked), |_| {});
     let result = tokio::time::timeout(STEP, run).await.expect("the agent kept retrying");
     assert!(result.is_err());
+}
+
+/// Next message the agent sends, as the scripted server sees it. `None` once
+/// the agent has closed the connection.
+async fn next_from_agent(ws: &mut Socket) -> Option<ClientMessage> {
+    let step = async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    return Some(vv_protocol::decode::<ClientMessage>(&text).unwrap());
+                }
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return None,
+                Some(Ok(_)) => {} // keep-alive pings
+            }
+        }
+    };
+    tokio::time::timeout(STEP, step).await.expect("nothing from the agent")
+}
+
+#[tokio::test]
+async fn closing_the_agent_ends_what_it_had_started_and_disconnects() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (close, closed) = tokio::sync::oneshot::channel::<()>();
+    let agent = tokio::spawn(run_agent_until(config(url), Arc::new(NeverAsked), |_| {}, async {
+        let _ = closed.await;
+    }));
+
+    let (mut server, _) = accept_registration(&listener).await;
+    reply(&mut server, registered()).await;
+    // A viewer with the right password: unattended, so accepted at once.
+    reply(
+        &mut server,
+        ServerMessage::ConnectRequest { session_id: "s1".into(), password: "a-long-password".into() },
+    )
+    .await;
+    assert_eq!(
+        next_from_agent(&mut server).await,
+        Some(ClientMessage::Accept { session_id: "s1".into() })
+    );
+
+    // Closed before the viewer's offer arrives: the session is called off...
+    close.send(()).unwrap();
+    assert_eq!(
+        next_from_agent(&mut server).await,
+        Some(ClientMessage::Hangup { session_id: "s1".into() })
+    );
+    // ...the agent leaves the server, and its run ends without an error.
+    assert_eq!(next_from_agent(&mut server).await, None);
+    let result = tokio::time::timeout(STEP, agent).await.expect("the agent kept running");
+    assert!(result.unwrap().is_ok());
 }

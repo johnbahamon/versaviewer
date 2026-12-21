@@ -200,7 +200,8 @@ fn print_event(event: AgentEvent, unattended: bool) {
             set_indicator(true);
             println!("\n  ██ SESIÓN REMOTA ACTIVA ██  ({session_id})");
             println!("  Un técnico está viendo y controlando este equipo.");
-            println!("  Para terminarla, cierre esta ventana o pulse Ctrl+C.\n");
+            println!("  Para terminarla, cierre esta ventana o pulse Ctrl+C: el técnico");
+            println!("  quedará desconectado y no podrá volver a entrar por su cuenta.\n");
         }
         AgentEvent::SessionEnded { reason, .. } => {
             set_indicator(false);
@@ -306,6 +307,60 @@ async fn main() -> Result<()> {
         println!("  ⚠  Modo DESATENDIDO: las sesiones con la contraseña fija se aceptan sin preguntar.");
     }
 
-    vv_engine::agent::run_agent(config, Arc::new(LocalConsent), move |e| print_event(e, unattended))
-        .await
+    let closing = async {
+        exit_requested().await;
+        println!("\n  Cerrando el agente...");
+    };
+    vv_engine::agent::run_agent_until(
+        config,
+        Arc::new(LocalConsent),
+        move |e| print_event(e, unattended),
+        closing,
+    )
+    .await?;
+    set_indicator(false);
+    // Not a plain return: a consent prompt nobody answered would keep the
+    // process alive waiting for its answer.
+    std::process::exit(0);
+}
+
+/// Completes when the user closes the agent: Ctrl+C, the console window
+/// being closed, or the session ending (logoff, shutdown). Windows gives a
+/// process about five seconds after that, enough to say goodbye to a viewer.
+#[cfg(windows)]
+async fn exit_requested() {
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let handlers = (ctrl_c(), ctrl_break(), ctrl_close(), ctrl_logoff(), ctrl_shutdown());
+    let (Ok(mut c), Ok(mut brk), Ok(mut close), Ok(mut logoff), Ok(mut shutdown)) = handlers else {
+        eprintln!("  Aviso: no se pudo vigilar el cierre de la consola.");
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = c.recv() => {}
+        _ = brk.recv() => {}
+        _ = close.recv() => {}
+        _ = logoff.recv() => {}
+        _ = shutdown.recv() => {}
+    }
+}
+
+/// Completes when the user closes the agent: Ctrl+C, the terminal being
+/// closed (SIGHUP) or a polite kill (SIGTERM).
+#[cfg(not(windows))]
+async fn exit_requested() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let handlers = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    );
+    let (Ok(mut interrupt), Ok(mut terminate), Ok(mut hangup)) = handlers else {
+        eprintln!("  Aviso: no se pudieron vigilar las señales de cierre.");
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+        _ = hangup.recv() => {}
+    }
 }

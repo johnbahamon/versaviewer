@@ -143,6 +143,7 @@ desatendido). Una sesión que requiere consentimiento no se retoma (ADR-0010).
 | Indicador visible de sesión | ✅ Título de consola + banner (Fase 1: icono de bandeja + borde) |
 | Validación de mensajes | ✅ Esquema estricto en el servidor; solo los miembros de una sesión pueden enviarle SDP |
 | Liberación de input al terminar | ✅ `release_all` al cerrar la sesión o perder el foco |
+| El usuario remoto puede terminar la sesión | ✅ Cerrar el agente despide al viewer (`bye`), que no reintenta (ADR-0010) |
 | Portapapeles | ✅ Solo texto y solo lo copiado durante la sesión (agente) o al enfocar la ventana (viewer); avisado en el consentimiento; `--no-clipboard` lo desactiva |
 | Autenticación mutua de dispositivos | ⏳ Fase 2: par de claves por dispositivo |
 | RBAC, auditoría, MFA, OIDC | ⏳ Fase 2 / Fase 11 |

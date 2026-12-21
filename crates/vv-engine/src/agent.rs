@@ -16,6 +16,11 @@
 //!   while the session lasts (see [`crate::clipboard`]). The consent request
 //!   says whether it is.
 //!
+//! Ending: [`run_agent_until`] lets the app close the agent on purpose. A
+//! viewer in session is then told goodbye, which is what tells a deliberate
+//! end from a dropped connection: a viewer comes back by itself after the
+//! second, never after the first.
+//!
 //! Availability: the agent keeps itself registered. If the signaling server
 //! is unreachable or the connection drops it reconnects with backoff, under
 //! the same device ID and password. A session that is already running is not
@@ -38,6 +43,10 @@ use vv_transport::{ConnectionState, Peer, PeerEvent, Role, SignalingClient, Tran
 
 /// How long the server may take to confirm a registration.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long closing the agent waits for a session to end cleanly.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a goodbye waits for the viewer to hang up in response.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(2);
 const RECONNECT_MIN: Duration = Duration::from_secs(1);
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
 
@@ -93,6 +102,16 @@ pub struct AgentConfig {
 
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 
+/// Tells a running session to end, and how.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    No,
+    /// The other side is gone or has ended it: just clean up.
+    Remote,
+    /// This device is ending it on purpose: say goodbye to the viewer first.
+    Local,
+}
+
 enum Phase {
     Idle,
     /// Waiting for the local user's decision.
@@ -101,7 +120,7 @@ enum Phase {
     AwaitingOffer { session_id: String },
     Active {
         session_id: String,
-        stop: watch::Sender<bool>,
+        stop: watch::Sender<Stop>,
         /// The viewer's ICE candidates, relayed to the session task.
         candidates: mpsc::UnboundedSender<String>,
     },
@@ -155,6 +174,19 @@ pub async fn run_agent(
     prompt: Arc<dyn ConsentPrompt>,
     on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
 ) -> Result<()> {
+    run_agent_until(config, prompt, on_event, std::future::pending()).await
+}
+
+/// Like [`run_agent`], until `shutdown` completes. The agent then ends on
+/// purpose: a viewer in session gets a goodbye (so it does not try to come
+/// back), a pending request is turned down, and `Ok` is returned.
+pub async fn run_agent_until(
+    config: AgentConfig,
+    prompt: Arc<dyn ConsentPrompt>,
+    on_event: impl Fn(AgentEvent) + Send + Sync + 'static,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    tokio::pin!(shutdown);
     let on_event: EventSink = Arc::new(on_event);
     if let ConsentPolicy::Unattended { password } = &config.consent {
         anyhow::ensure!(
@@ -194,6 +226,7 @@ pub async fn run_agent(
         let mut lost: Option<String> = None;
 
         tokio::select! {
+            _ = &mut shutdown => break,
             _ = tokio::time::sleep_until(next_attempt), if is_down => {
                 // Awaited in place: while down there is nothing else urgent
                 // for this loop, and a running session has its own task.
@@ -279,7 +312,7 @@ pub async fn run_agent(
                             tracing::warn!("SDP for unknown session ignored");
                             continue;
                         }
-                        let (stop_tx, stop_rx) = watch::channel(false);
+                        let (stop_tx, stop_rx) = watch::channel(Stop::No);
                         let (candidates_tx, candidates_rx) = mpsc::unbounded_channel();
                         let outbound = outbound_tx.clone();
                         let ended = ended_tx.clone();
@@ -306,7 +339,7 @@ pub async fn run_agent(
                     ServerMessage::Hangup { session_id } => {
                         if phase.session_id() == Some(session_id.as_str()) {
                             match &phase {
-                                Phase::Active { stop, .. } => { let _ = stop.send(true); }
+                                Phase::Active { stop, .. } => { let _ = stop.send(Stop::Remote); }
                                 _ => phase = Phase::Idle,
                             }
                         }
@@ -346,6 +379,33 @@ pub async fn run_agent(
 
         go_offline(&mut link, &mut phase, &mut backoff, &mut next_attempt, lost, &on_event);
     }
+
+    // Closing on purpose: whoever is on the other side is told, instead of
+    // being left to find out from a dead connection.
+    match std::mem::replace(&mut phase, Phase::Idle) {
+        Phase::Idle => {}
+        Phase::AwaitingConsent { session_id } => link.send(ClientMessage::Reject {
+            session_id,
+            reason: "the remote device is closing".into(),
+        }),
+        Phase::AwaitingOffer { session_id } => link.send(ClientMessage::Hangup { session_id }),
+        Phase::Active { stop, .. } => {
+            let _ = stop.send(Stop::Local);
+            match tokio::time::timeout(SHUTDOWN_TIMEOUT, ended_rx.recv()).await {
+                Ok(Some((session_id, reason))) => {
+                    on_event(AgentEvent::SessionEnded { session_id, reason });
+                }
+                _ => tracing::warn!("the session did not end in time; closing anyway"),
+            }
+            // The session's own hangup for the server.
+            while let Ok(msg) = outbound_rx.try_recv() {
+                link.send(msg);
+            }
+        }
+    }
+    // Give the WebSocket writer a moment to flush.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    Ok(())
 }
 
 /// Drops the signaling connection (if `lost` says why) and schedules the next
@@ -379,7 +439,7 @@ async fn run_session(
     session_id: &str,
     offer: &str,
     signaling: &mpsc::UnboundedSender<ClientMessage>,
-    stop: watch::Receiver<bool>,
+    stop: watch::Receiver<Stop>,
     remote_candidates: mpsc::UnboundedReceiver<String>,
 ) -> Result<String> {
     let (mut peer, events) = Peer::new(Role::Agent, &config.transport).await?;
@@ -398,7 +458,7 @@ async fn drive_session(
     signaling: &mpsc::UnboundedSender<ClientMessage>,
     peer: &mut Peer,
     mut events: mpsc::UnboundedReceiver<PeerEvent>,
-    mut stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<Stop>,
     mut remote_candidates: mpsc::UnboundedReceiver<String>,
 ) -> Result<String> {
     // Answer first, start capturing after: the ICE/DTLS handshake then runs
@@ -438,7 +498,30 @@ async fn drive_session(
 
     let reason = loop {
         tokio::select! {
-            _ = stop.changed() => break "ended by viewer".to_string(),
+            _ = stop.changed() => {
+                let why = *stop.borrow();
+                if why != Stop::Local {
+                    break "ended by viewer".to_string();
+                }
+                let _ = peer.send_control(&ControlMessage::Bye).await;
+                // The viewer hangs up as soon as it reads the goodbye. Waiting
+                // for that is how we know it arrived before the connection
+                // is torn down (a goodbye that is lost looks like a drop).
+                let hung_up = async {
+                    loop {
+                        match events.recv().await {
+                            None
+                            | Some(PeerEvent::ControlClosed)
+                            | Some(PeerEvent::State(ConnectionState::Closed | ConnectionState::Failed)) => break,
+                            Some(_) => {}
+                        }
+                    }
+                };
+                if tokio::time::timeout(GOODBYE_TIMEOUT, hung_up).await.is_err() {
+                    tracing::debug!("the viewer did not hang up after the goodbye");
+                }
+                break "ended on this device".to_string();
+            }
             dims = &mut dims_rx, if screen.is_none() => match dims {
                 Ok(Ok((width, height))) => {
                     screen = Some((width, height));

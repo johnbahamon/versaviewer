@@ -128,6 +128,10 @@ tarda unos 30 s en detectarse. Con `--no-reconnect` no lo intenta.
 En modo asistido (contraseña de un solo uso y diálogo de consentimiento) la
 sesión termina y hay que conectar de nuevo con la contraseña nueva.
 
+Cerrar el agente (Ctrl+C o cerrar su ventana) es distinto de un corte: avisa
+al viewer, que da la sesión por terminada y **no** vuelve a entrar aunque el
+agente se abra otra vez.
+
 ## 5. Probar el fallback por TURN (criterio MVP #8)
 
 ```sh

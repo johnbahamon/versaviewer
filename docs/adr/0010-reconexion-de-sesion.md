@@ -41,13 +41,11 @@ servidor aún no se ha enterado de que no está.
   de los cortes breves.
 - Si quien pierde la red es el viewer, el agente puede seguir `busy` hasta que
   su propio ICE falle (otros ~30 s); el viewer reintenta mientras tanto.
-- En acceso desatendido, cerrar el agente no impide que un viewer abierto
-  vuelva a entrar si el agente se arranca de nuevo dentro de la ventana de
-  2 min. Es coherente con ese modo (la contraseña fija ya lo permite), pero
-  conviene saberlo.
-- El agente no tiene todavía una forma de terminar la sesión "a propósito"
-  salvo cerrarse; cuando la tenga deberá enviar `bye` para que el viewer no
-  reintente.
+- **Cerrar el agente es un final a propósito.** Al cerrarlo (Ctrl+C, cerrar la
+  consola, cerrar sesión o apagar Windows) envía `bye` al viewer y espera a
+  que cuelgue antes de salir, así que el viewer no reintenta aunque el agente
+  se vuelva a abrir enseguida. Lo que sí se reintenta es lo que no puede
+  despedirse: un agente que muere de golpe o un equipo que pierde la red.
 - `--no-reconnect` en el viewer lo desactiva.
 
 ## Medido en el Mac (agente y viewer en el mismo equipo)
@@ -57,3 +55,4 @@ servidor aún no se ha enterado de que no está.
 | El agente muere y se arranca 4 s después | vídeo de vuelta 2,7 s después del arranque |
 | El agente deja de responder 45 s | corte detectado a los 28 s; vídeo de vuelta 5,5 s después de que respondiera |
 | Sesión con consentimiento, el agente muere | termina sin reintentar |
+| El agente se cierra con Ctrl+C o SIGTERM | sale en 0,13 s; el viewer termina sin reintentar |
