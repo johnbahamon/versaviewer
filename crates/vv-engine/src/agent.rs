@@ -21,6 +21,7 @@
 //! the same device ID and password. A session that is already running is not
 //! interrupted by that: it only needs signaling to start.
 
+use crate::backoff::Backoff;
 use crate::clipboard::{self, ClipboardSource};
 use crate::credentials::{self, AttemptLimiter};
 use anyhow::{Result, anyhow};
@@ -146,32 +147,6 @@ impl Link {
     }
 }
 
-/// Reconnection delays: 1 s, 2 s, 4 s... up to 30 s, each varied by ±20 % so
-/// that many agents do not all come back at the same instant after a server
-/// restart.
-#[derive(Default)]
-struct Backoff {
-    attempt: u32,
-}
-
-impl Backoff {
-    fn next_delay(&mut self) -> Duration {
-        let base = RECONNECT_MIN.saturating_mul(1 << self.attempt.min(5)).min(RECONNECT_MAX);
-        self.attempt = self.attempt.saturating_add(1);
-        let mut byte = [0u8; 1];
-        // Jitter is not security relevant: fall back to none if the RNG fails.
-        let jitter = match getrandom::fill(&mut byte) {
-            Ok(()) => f32::from(byte[0]) / 255.0,
-            Err(_) => 0.5,
-        };
-        base.mul_f32(0.8 + 0.4 * jitter)
-    }
-
-    fn reset(&mut self) {
-        self.attempt = 0;
-    }
-}
-
 /// Runs the agent. It stays registered with the signaling server for as long
 /// as the process lives, reconnecting by itself, so this only returns on an
 /// error that retrying cannot fix (bad configuration).
@@ -206,7 +181,7 @@ pub async fn run_agent(
     let config = Arc::new(config);
 
     let mut link = Link::Down;
-    let mut backoff = Backoff::default();
+    let mut backoff = Backoff::new(RECONNECT_MIN, RECONNECT_MAX);
     let mut next_attempt = tokio::time::Instant::now();
 
     loop {
@@ -262,7 +237,7 @@ pub async fn run_agent(
                             reason: reason.to_owned(),
                         };
                         if !matches!(phase, Phase::Idle) {
-                            link.send(reject("busy"));
+                            link.send(reject(vv_protocol::signal::rejection::BUSY));
                         } else if let Some(wait) = limiter.locked(now) {
                             link.send(reject(&format!(
                                 "too many failed attempts, retry in {}s", wait.as_secs() + 1
@@ -519,6 +494,11 @@ async fn drive_session(
                     }
                     PeerEvent::ControlOpen => {
                         control_open = true;
+                        // Unattended access: the same password opens the next
+                        // session too, so the viewer may come back by itself
+                        // after a drop. With consent per session it may not.
+                        let reconnect = matches!(config.consent, ConsentPolicy::Unattended { .. });
+                        let _ = peer.send_control(&ControlMessage::SessionInfo { reconnect }).await;
                         if let Some((width, height)) = screen {
                             let _ = peer.send_control(&ControlMessage::ScreenInfo { width, height }).await;
                         }

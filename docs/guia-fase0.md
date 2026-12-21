@@ -118,6 +118,16 @@ Solo texto, hasta unos 60 KB. El agente comparte únicamente lo que se copie
 **durante** la sesión; lo que hubiera antes en el portapapeles del PC no se
 envía. Para desactivarlo, arranca el agente o el viewer con `--no-clipboard`.
 
+### Si la sesión se corta
+
+En **modo desatendido** el viewer se reconecta solo: la ventana muestra
+`Reconectando...` con la última imagen y reintenta durante 2 minutos (cambio de
+red, el agente reiniciándose, el PC sin responder un rato). Un corte sin aviso
+tarda unos 30 s en detectarse. Con `--no-reconnect` no lo intenta.
+
+En modo asistido (contraseña de un solo uso y diálogo de consentimiento) la
+sesión termina y hay que conectar de nuevo con la contraseña nueva.
+
 ## 5. Probar el fallback por TURN (criterio MVP #8)
 
 ```sh
@@ -173,6 +183,7 @@ Opciones para diagnosticar:
 | Síntoma | Causa probable |
 |---|---|
 | `device offline` | El agente no está conectado al mismo servidor / ID mal escrito. Tras reiniciar el servidor el agente tarda hasta 30 s en volver. |
+| `... (no se pudo reconectar)` | La sesión se cortó y el equipo remoto no volvió en 2 minutos. Comprueba que el agente sigue abierto y conecta de nuevo. |
 | `protocol mismatch` / `unsupported protocol` | Agente, viewer y servidor son de versiones distintas: actualiza los tres (recompila y copia de nuevo `vv-agent.exe`). |
 | Se queda en "Negociando conexión WebRTC" | Firewall de Windows bloqueando UDP; permite el exe en redes privadas. |
 | Pantalla negra en apps elevadas / UAC | Limitación conocida de la Fase 0 (ver abajo). |

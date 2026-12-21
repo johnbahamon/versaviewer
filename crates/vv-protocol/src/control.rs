@@ -33,6 +33,11 @@ pub enum ControlMessage {
     RequestKeyframe,
     /// Remote screen description, sent by the agent when the channel opens.
     ScreenInfo { width: u32, height: u32 },
+    /// Sent by the agent when the channel opens. `reconnect`: if the session
+    /// drops, the viewer may start it again with the same credentials and
+    /// without anyone accepting it (unattended access). A viewer that never
+    /// gets this message must assume it may not.
+    SessionInfo { reconnect: bool },
     /// Text copied on the sender's side, for the receiver's clipboard. Line
     /// endings are `\n`; the receiver converts them to its own convention.
     Clipboard { text: String },
@@ -56,6 +61,12 @@ mod tests {
         let json = crate::encode(&msg).unwrap();
         assert_eq!(json, r#"{"type":"clipboard","text":"línea 1\nlínea \"2\""}"#);
         assert_eq!(crate::decode::<ControlMessage>(&json).unwrap(), msg);
+    }
+
+    #[test]
+    fn session_info_format() {
+        let msg = ControlMessage::SessionInfo { reconnect: true };
+        assert_eq!(crate::encode(&msg).unwrap(), r#"{"type":"session_info","reconnect":true}"#);
     }
 
     #[test]

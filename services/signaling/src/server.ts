@@ -109,6 +109,7 @@ export function startServer(opts: ServerOptions) {
           }
           const agent = devices.get(msg.device_id);
           if (!agent || agent.ws.readyState !== WebSocket.OPEN) {
+            // Viewers retry on this exact reason (vv-protocol: rejection::DEVICE_OFFLINE).
             return send(client, { type: "rejected", session_id: null, reason: "device offline" });
           }
           if (agent === client) {

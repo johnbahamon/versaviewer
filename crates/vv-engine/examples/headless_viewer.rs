@@ -5,6 +5,9 @@
 //!
 //! Silent unless `RUST_LOG` is set (e.g. `RUST_LOG=info,rtc_ice=debug`).
 //!
+//! A session that drops is an error, unless `VV_SMOKE_RECONNECT=<seconds>`
+//! allows that long to get it back (each drop is printed as `reconnecting`).
+//!
 //! With `VV_SMOKE_CLIPBOARD=<text>` it also exercises clipboard sharing, on an
 //! in-memory clipboard of its own: `<text>` is shared with the agent once
 //! connected, and whatever the agent shares is printed as
@@ -43,6 +46,10 @@ async fn main() -> anyhow::Result<()> {
         anyhow::bail!("usage: headless_viewer <ws-url> <device-id> <password> [secs]");
     };
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(5);
+    let reconnect_window = std::env::var("VV_SMOKE_RECONNECT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map(Duration::from_secs);
     let clipboard = std::env::var("VV_SMOKE_CLIPBOARD").ok().map(|text| -> ClipboardSource {
         Arc::new(move || Ok(Box::new(SmokeClipboard(Some(text.clone())))))
     });
@@ -65,14 +72,18 @@ async fn main() -> anyhow::Result<()> {
             password,
             transport: TransportConfig { ice_servers: vec![], ..Default::default() },
             clipboard,
+            reconnect_window,
         },
         move |e| {
             let mut s = s.lock().unwrap();
             match e {
                 ViewerEvent::Status(m) => println!("status: {m}"),
                 ViewerEvent::Connected => {
-                    s.connected_at = Some(Instant::now());
-                    println!("connected after {:?}", started.elapsed());
+                    s.connected_at.get_or_insert_with(Instant::now);
+                    println!("connected after {:?} (frames so far: {})", started.elapsed(), s.frames);
+                }
+                ViewerEvent::Reconnecting { reason, retry_in } => {
+                    println!("reconnecting in {retry_in:.1?} after {:?}: {reason}", started.elapsed());
                 }
                 ViewerEvent::Frame(f) => {
                     if s.frames == 0 {

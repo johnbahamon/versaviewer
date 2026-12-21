@@ -9,6 +9,7 @@
 //! Apps (CLI today, Flutter later via FFI) must contain no session logic.
 
 pub mod agent;
+mod backoff;
 pub mod clipboard;
 pub mod credentials;
 pub mod viewer;

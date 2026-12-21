@@ -17,6 +17,7 @@
 | [0007](adr/0007-tuberia-gpu.md) | Tubería de vídeo en GPU en Windows (D3D11 + Media Foundation) |
 | [0008](adr/0008-ice-y-reconexion.md) | Candidatos ICE con espera acotada + trickle; reconexión del agente |
 | [0009](adr/0009-portapapeles.md) | Portapapeles compartido (texto) |
+| [0010](adr/0010-reconexion-de-sesion.md) | Reconexión automática de la sesión |
 
 ## Desarrollo
 

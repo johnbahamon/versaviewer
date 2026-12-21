@@ -54,7 +54,7 @@ flowchart TB
 | `vv-input` | Inyección de input con teclas físicas (W3C `code`) | SendInput (Win), enigo (otros) | Multi-monitor, SAS vía servicio |
 | `vv-clipboard` | Portapapeles de texto del SO y lógica de qué se comparte (ADR-0009) | `arboard`; contador de cambios en Windows | Imágenes y archivos (transferencia al pegar) |
 | `vv-transport` | WebRTC (webrtc-rs 0.21), ICE con trickle (ADR-0008), reensamblado RTP, cliente WS con keep-alive | ✅ | Jitter buffer, BWE → bitrate |
-| `vv-engine` | Orquestación agente/viewer, OTP, rate limit, consentimiento, reconexión del agente a la señalización | ✅ | Reconexión de sesiones, FFI para Flutter |
+| `vv-engine` | Orquestación agente/viewer, OTP, rate limit, consentimiento, reconexión del agente a la señalización (ADR-0008) y de la sesión (ADR-0010) | ✅ | FFI para Flutter |
 | `services/signaling` | Presencia + broker de sesiones + relay de SDP y candidatos ICE | Node `ws` | NestJS + Redis + JWT + auditoría |
 
 ## 3. Secuencia de conexión
@@ -98,6 +98,10 @@ El agente se mantiene registrado: si la señalización no responde o la conexió
 cae, reintenta con espera creciente (1–30 s) con el mismo ID y contraseña. Una
 sesión ya establecida no depende de la señalización y continúa (ADR-0008).
 
+Si lo que se pierde es la sesión, el viewer repite esta misma secuencia por sí
+solo durante un máximo de 2 min, siempre que el agente lo permita (acceso
+desatendido). Una sesión que requiere consentimiento no se retoma (ADR-0010).
+
 ## 4. Protocolo
 
 - **Señalización** (`crates/vv-protocol/src/signal.rs`, espejo en
@@ -110,6 +114,8 @@ sesión ya establecida no depende de la señalización y continúa (ADR-0008).
   - Teclas por **posición física** (W3C `KeyboardEvent.code`); la distribución
     del teclado remoto decide el carácter.
   - `request_keyframe` cuando el viewer detecta pérdida de paquetes.
+  - `session_info { reconnect }` del agente al abrirse el canal: si el viewer
+    puede retomar la sesión por su cuenta tras un corte (ADR-0010).
   - `clipboard { text }` en ambos sentidos: texto con saltos `\n`, máx.
     60 000 bytes codificado (ADR-0009).
 - **Vídeo**: H.264 Constrained Baseline (`42e01f`, packetization-mode 1) sobre
@@ -153,5 +159,5 @@ permisos del SO (blueprint §6).
 | **0** ✅ | Prueba de viabilidad: agente Windows, viewer Mac, P2P/TURN, control |
 | 1 (en curso) | Rendimiento: ✅ DXGI, ✅ escalado en GPU + encoder HW (ADR-0007), ✅ captura/codificación en paralelo, ✅ trickle ICE y ✅ reconexión del agente (ADR-0008); pendiente: validar la tubería GPU en hardware real, decodificación HW en el viewer, jitter buffer, adaptación de bitrate, icono de bandeja |
 | 2 | Backend NestJS (auth OIDC, dispositivos, sesiones, TURN REST credentials), `wss://`, agente como servicio de Windows (UAC, Ctrl+Alt+Supr) |
-| 3 | ✅ Portapapeles de texto (ADR-0009, adelantado); pendiente: multi-monitor, reconexión automática de sesiones |
+| 3 | ✅ Portapapeles de texto (ADR-0009) y ✅ reconexión automática de la sesión (ADR-0010), adelantados; pendiente: multi-monitor |
 | 4+ | Transferencia de archivos, agentes macOS/Linux, móviles, gestión empresarial (orden del blueprint §8) |

@@ -26,6 +26,15 @@
 
 use serde::{Deserialize, Serialize};
 
+/// `reason` values of [`ServerMessage::Rejected`] that a viewer acts on.
+/// Every other reason is only shown to the user.
+pub mod rejection {
+    /// No agent is registered under that ID right now (set by the server).
+    pub const DEVICE_OFFLINE: &str = "device offline";
+    /// The agent is in another session (set by the agent).
+    pub const BUSY: &str = "busy";
+}
+
 /// Messages sent by agents and viewers to the server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

@@ -55,6 +55,9 @@ struct Cli {
     /// Do not share the clipboard (text) with the remote device.
     #[arg(long)]
     no_clipboard: bool,
+    /// Do not start the session again by itself when it drops.
+    #[arg(long)]
+    no_reconnect: bool,
 }
 
 #[derive(Debug)]
@@ -196,6 +199,18 @@ impl ApplicationHandler<UiEvent> for App {
                 if self.focused {
                     self.handle.share_clipboard();
                 }
+            }
+            ViewerEvent::Reconnecting { reason, retry_in } => {
+                eprintln!(
+                    "Sesión interrumpida: {reason}. Reconectando en {} s...",
+                    retry_in.as_secs().max(1)
+                );
+                // The last frame stays on screen; input goes nowhere until
+                // the session is back.
+                self.connected = false;
+                self.pressed_keys.clear();
+                self.status = "Reconectando...".into();
+                self.set_title();
             }
             ViewerEvent::ScreenInfo { width, height } => {
                 tracing::info!("remote screen {width}x{height}");
@@ -372,6 +387,8 @@ fn main() -> Result<()> {
                 cli.relay_only,
             ),
             clipboard: (!cli.no_clipboard).then(vv_engine::system_clipboard),
+            reconnect_window: (!cli.no_reconnect)
+                .then_some(vv_engine::viewer::DEFAULT_RECONNECT_WINDOW),
         },
         move |event| {
             let _ = proxy.send_event(UiEvent::Engine(event));
