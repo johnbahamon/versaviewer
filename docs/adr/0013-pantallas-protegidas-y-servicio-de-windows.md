@@ -156,6 +156,10 @@ escribiéndolo en `vv-viewer`. Si el agente muere, el servicio lo relanza en el
 mismo segundo. «Terminar» acaba la sesión y la siguiente funciona. Instalar
 encima de un servicio en marcha despide al viewer y lo actualiza (el
 ejecutable sigue en uso un instante tras detenerse: se reintenta la copia).
+Tras reiniciar el equipo el agente está disponible a los 29 s sin que nadie
+inicie sesión; se entra con el PIN desde el viewer sin que la sesión se corte.
+Desinstalar despide al viewer y borra el servicio y la contraseña (quedan el
+ejecutable y los registros en `Program Files`).
 
 ## Alternativas descartadas como solución
 - **Ejecutar el agente «como administrador»:** permite controlar ventanas
@@ -167,7 +171,7 @@ ejecutable sigue en uso un instante tras detenerse: se reintenta la copia).
   protegida, y tampoco da acceso al escritorio seguro.
 
 ## Sin verificar
-- Del servicio: arranque con el equipo, cambio de usuario y desinstalar.
+- Del servicio: cambio rápido de usuario y cierre de sesión de Windows.
 - Los casos con el equipo bloqueado y el agente sin instalar (parte 1). La cuenta de la VM es de
   Microsoft y desbloquearla exige a su dueño un código cada vez. El inicio de
   sesión usa el mismo mecanismo que el UAC, que sí se probó; la cortina con la
