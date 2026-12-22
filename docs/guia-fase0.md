@@ -224,7 +224,7 @@ de consentimiento, el portapapeles ni la conexión real entre dos equipos.
 | `... (no se pudo reconectar)` | La sesión se cortó y el equipo remoto no volvió en 2 minutos. Comprueba que el agente sigue abierto y conecta de nuevo. |
 | `protocol mismatch` / `unsupported protocol` | Agente, viewer y servidor son de versiones distintas: actualiza los tres (recompila y copia de nuevo `vv-agent.exe`). |
 | Se queda en "Negociando conexión WebRTC" | Firewall de Windows bloqueando UDP; permite el exe en redes privadas. |
-| Pantalla negra en apps elevadas / UAC | Limitación conocida de la Fase 0 (ver abajo). |
+| El título dice `Pantalla protegida en el equipo remoto` y la imagen no se mueve | Windows muestra allí un aviso de permisos (UAC), el inicio de sesión o Ctrl+Alt+Supr. El agente no puede verlo ni manejarlo: alguien tiene que cerrarlo en el PC. La sesión sigue y el vídeo vuelve solo (ver abajo). |
 | El mouse no actúa sobre el Administrador de tareas | UIPI: un agente no elevado no puede inyectar en ventanas elevadas. |
 | Logs más detallados | `RUST_LOG=debug` (o `$env:RUST_LOG="debug"` en PowerShell). |
 
@@ -240,8 +240,16 @@ de consentimiento, el portapapeles ni la conexión real entre dos equipos.
 - El cursor remoto no se dibuja en el vídeo; se ve el cursor del Mac.
 - Los logs `stream stats` (agente) y `receive stats` (viewer) muestran fps y
   milisegundos por etapa (captura, conversión, codificación, decodificación).
-- No ve el escritorio seguro (UAC, pantalla de bloqueo) ni puede enviar
-  Ctrl+Alt+Supr: requiere el agente como **servicio de Windows** (Fase 2).
+- No ve ni controla las **pantallas protegidas** de Windows: el aviso de
+  permisos (UAC), el inicio de sesión y Ctrl+Alt+Supr. Mientras una está en
+  pantalla la sesión sigue, la imagen queda como estaba, el teclado y el mouse
+  no llegan y el viewer lo indica en el título. La cortina de bloqueo (reloj y
+  fondo) sí se ve, pero no se puede iniciar sesión desde el viewer: un PC
+  bloqueado no sirve para acceso desatendido. Verlas y manejarlas requiere el
+  agente como **servicio de Windows** (ADR-0013, Fase 2).
+- Al empezar una sesión el agente enciende la pantalla del PC si estaba
+  apagada. Durante la sesión no la mantiene despierta: si solo miras, acabará
+  apagándose y la imagen se quedará quieta hasta que muevas el mouse.
 - La conexión se establece en ~0,3 s en LAN; si el servidor STUN/TURN no
   responde, ~0,3 s más por lado en lugar de los 4 s de antes (ADR-0008).
 - El portapapeles solo comparte texto (sin imágenes ni archivos).

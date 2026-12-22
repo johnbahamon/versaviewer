@@ -38,6 +38,12 @@ pub enum ControlMessage {
     /// without anyone accepting it (unattended access). A viewer that never
     /// gets this message must assume it may not.
     SessionInfo { reconnect: bool },
+    /// Sent by the agent when it loses or regains the screen. `blocked`:
+    /// the remote system is showing a screen of its own that the agent can
+    /// neither capture nor send input to (on Windows: an elevation prompt,
+    /// the sign-in screen, Ctrl+Alt+Del). The picture stays as it was and
+    /// input goes nowhere until that screen is dismissed over there.
+    ScreenBlocked { blocked: bool },
     /// Text copied on the sender's side, for the receiver's clipboard. Line
     /// endings are `\n`; the receiver converts them to its own convention.
     Clipboard { text: String },
@@ -53,6 +59,8 @@ mod tests {
     fn key_message_format() {
         let msg = ControlMessage::Key { code: "KeyA".into(), down: true };
         assert_eq!(crate::encode(&msg).unwrap(), r#"{"type":"key","code":"KeyA","down":true}"#);
+        let msg = ControlMessage::ScreenBlocked { blocked: true };
+        assert_eq!(crate::encode(&msg).unwrap(), r#"{"type":"screen_blocked","blocked":true}"#);
     }
 
     #[test]

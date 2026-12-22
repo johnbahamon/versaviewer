@@ -136,3 +136,29 @@ impl InputInjector for SendInputInjector {
         Ok(())
     }
 }
+
+/// See [`crate::input_desktop_reachable`]. The desktop that receives input
+/// can be opened by its own user, and by nobody but the system when it is
+/// the secure one.
+pub fn input_desktop_reachable() -> bool {
+    use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_READOBJECTS, OpenInputDesktop};
+    // SAFETY: no pointers go in; the handle that comes out is closed below.
+    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
+    if desktop.is_null() {
+        return false;
+    }
+    // SAFETY: a handle this function has just opened.
+    unsafe { CloseDesktop(desktop) };
+    true
+}
+
+/// See [`crate::wake_display`]: one pixel there and back.
+pub fn wake_display() {
+    let nudge = [
+        SendInputInjector::mouse(1, 0, 0, MOUSEEVENTF_MOVE),
+        SendInputInjector::mouse(-1, 0, 0, MOUSEEVENTF_MOVE),
+    ];
+    if let Err(e) = SendInputInjector::send(&nudge) {
+        tracing::debug!("could not nudge the display awake: {e:#}");
+    }
+}

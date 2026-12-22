@@ -6,7 +6,9 @@
 //! keyboard too, `VV_SMOKE_KEYS="KeyH KeyO KeyL KeyA"` types those keys first.
 //!
 //! `VV_SMOKE_SAVE_FRAME=<file.ppm>` writes the last decoded picture there, to
-//! look at what actually arrived.
+//! look at what actually arrived. With `VV_SMOKE_SAVE_EVERY=<seconds>` too,
+//! the picture of that moment is also written every so often, as
+//! `<file.ppm>.<seconds since the start>`.
 //!
 //! cargo run -p vv-engine --example headless_viewer -- ws://127.0.0.1:8080 <ID> <PASSWORD> [secs]
 //!
@@ -38,6 +40,13 @@ impl Clipboard for SmokeClipboard {
         self.0 = Some(text.to_owned());
         Ok(())
     }
+}
+
+/// A picture as a binary PPM: a header and three bytes per pixel.
+fn ppm((width, height): (u32, u32), xrgb: &[u32]) -> Vec<u8> {
+    let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
+    out.extend(xrgb.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+    out
 }
 
 #[tokio::main]
@@ -106,6 +115,9 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
                 ViewerEvent::ScreenInfo { width, height } => println!("screen info {width}x{height}"),
+                ViewerEvent::ScreenBlocked(blocked) => {
+                    println!("screen blocked: {blocked} after {:?}", started.elapsed());
+                }
                 ViewerEvent::Ended(r) => s.ended = Some(r),
             }
         },
@@ -114,10 +126,20 @@ async fn main() -> anyhow::Result<()> {
     // Kept by the engine until the control channel is open.
     handle.share_clipboard();
 
+    let save_every = std::env::var("VV_SMOKE_SAVE_EVERY").ok().and_then(|s| s.parse().ok()).map(Duration::from_secs);
+    let mut next_save = save_every.map(|every| Instant::now() + every);
     let deadline = Instant::now() + Duration::from_secs(secs + 30);
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let s = stats.lock().unwrap();
+        if let (Some(path), Some(every), Some(pixels)) = (&save_frame, save_every, &s.last)
+            && next_save.is_some_and(|at| Instant::now() >= at)
+        {
+            next_save = Some(Instant::now() + every);
+            let mut name = path.clone();
+            name.push(format!(".{}", started.elapsed().as_secs()));
+            std::fs::write(name, ppm(s.size, pixels))?;
+        }
         if let Some(r) = &s.ended {
             anyhow::bail!("session ended early: {r}");
         }
@@ -149,10 +171,7 @@ async fn main() -> anyhow::Result<()> {
     let fps = s.frames as f32 / secs as f32;
     println!("RESULT frames={} size={}x{} avg_fps={fps:.1}", s.frames, s.size.0, s.size.1);
     if let (Some(path), Some(pixels)) = (save_frame, &s.last) {
-        // Binary PPM: a header and three bytes per pixel.
-        let mut ppm = format!("P6\n{} {}\n255\n", s.size.0, s.size.1).into_bytes();
-        ppm.extend(pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
-        std::fs::write(&path, ppm)?;
+        std::fs::write(&path, ppm(s.size, pixels))?;
         println!("last frame saved to {}", path.to_string_lossy());
     }
     anyhow::ensure!(s.frames > 0, "no frames decoded");

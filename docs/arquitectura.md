@@ -126,6 +126,8 @@ desatendido). Una sesión que requiere consentimiento no se retoma (ADR-0010).
     puede retomar la sesión por su cuenta tras un corte (ADR-0010).
   - `clipboard { text }` en ambos sentidos: texto con saltos `\n`, máx.
     60 000 bytes codificado (ADR-0009).
+  - `screen_blocked { blocked }` del agente cuando Windows pone delante una
+    pantalla que no puede capturar ni controlar, y cuando la quita (ADR-0013).
 - **Vídeo**: H.264 Constrained Baseline (`42e01f`, packetization-mode 1) sobre
   RTP; el viewer reensambla por marker bit y descarta hasta el próximo IDR al
   detectar huecos de secuencia.
@@ -153,6 +155,7 @@ desatendido). Una sesión que requiere consentimiento no se retoma (ADR-0010).
 | Indicador visible de sesión | ✅ Título de consola + banner (Fase 1: icono de bandeja + borde) |
 | Validación de mensajes | ✅ Esquema estricto en el servidor; solo los miembros de una sesión pueden enviarle SDP |
 | Liberación de input al terminar | ✅ `release_all` al cerrar la sesión o perder el foco |
+| Pantallas protegidas de Windows (UAC, inicio de sesión) | ⏳ No se ven ni se controlan; la sesión sigue y el viewer avisa (`screen_blocked`, ADR-0013). Verlas requiere el agente como servicio |
 | El usuario remoto puede terminar la sesión | ✅ Cerrar el agente despide al viewer (`bye`), que no reintenta (ADR-0010) |
 | Portapapeles | ✅ Solo texto y solo lo copiado durante la sesión (agente) o al enfocar la ventana (viewer); avisado en el consentimiento; `--no-clipboard` lo desactiva |
 | Autenticación mutua de dispositivos | ⏳ Fase 2: par de claves por dispositivo (hoy la autenticación mutua es por contraseña) |
@@ -169,6 +172,6 @@ permisos del SO (blueprint §6).
 |---|---|
 | **0** ✅ | Prueba de viabilidad: agente Windows, viewer Mac, P2P/TURN, control |
 | 1 (en curso) | Rendimiento: ✅ DXGI, ✅ escalado en GPU + encoder HW (ADR-0007), ✅ captura/codificación en paralelo, ✅ trickle ICE y ✅ reconexión del agente (ADR-0008); pendiente: validar la tubería GPU en hardware real, decodificación HW en el viewer, jitter buffer, adaptación de bitrate, icono de bandeja |
-| 2 | Backend NestJS (auth OIDC, dispositivos, sesiones, TURN REST credentials), `wss://`, agente como servicio de Windows (UAC, Ctrl+Alt+Supr) |
+| 2 | Backend NestJS (auth OIDC, dispositivos, sesiones, TURN REST credentials), `wss://`, agente como servicio de Windows (UAC, inicio de sesión, Ctrl+Alt+Supr; diseño en ADR-0013) |
 | 3 | ✅ Portapapeles de texto (ADR-0009) y ✅ reconexión automática de la sesión (ADR-0010), adelantados; pendiente: multi-monitor |
 | 4+ | Transferencia de archivos, agentes macOS/Linux, móviles, gestión empresarial (orden del blueprint §8) |

@@ -212,6 +212,21 @@ impl ApplicationHandler<UiEvent> for App {
                 self.status = "Reconectando...".into();
                 self.set_title();
             }
+            ViewerEvent::ScreenBlocked(true) => {
+                eprintln!(
+                    "El equipo remoto muestra una pantalla protegida (aviso de permisos, inicio de sesión \
+                     o Ctrl+Alt+Supr). No se puede ver ni controlar hasta que alguien la cierre allí."
+                );
+                // The last frame stays on screen, as it does over there
+                // behind the protected one.
+                self.status = "Pantalla protegida en el equipo remoto".into();
+                self.set_title();
+            }
+            ViewerEvent::ScreenBlocked(false) => {
+                eprintln!("La pantalla del equipo remoto vuelve a estar disponible.");
+                self.status = "Conectado".into();
+                self.set_title();
+            }
             ViewerEvent::ScreenInfo { width, height } => {
                 tracing::info!("remote screen {width}x{height}");
             }

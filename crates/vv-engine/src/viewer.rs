@@ -65,6 +65,11 @@ pub enum ViewerEvent {
     /// `Ended`.
     Reconnecting { reason: String, retry_in: Duration },
     ScreenInfo { width: u32, height: u32 },
+    /// The remote system is showing (`true`) or has stopped showing a screen
+    /// that the agent can neither capture nor control: the picture stands
+    /// still and input goes nowhere meanwhile. A new connection starts
+    /// unblocked.
+    ScreenBlocked(bool),
     Frame(DecodedFrame),
     Ended(String),
 }
@@ -438,6 +443,9 @@ async fn run_session(
                     }
                     PeerEvent::Control(ControlMessage::SessionInfo { reconnect }) => {
                         progress.resumable = reconnect;
+                    }
+                    PeerEvent::Control(ControlMessage::ScreenBlocked { blocked }) => {
+                        sink(ViewerEvent::ScreenBlocked(blocked));
                     }
                     PeerEvent::Control(ControlMessage::Bye) => {
                         break Ended::Final("sesión finalizada por el equipo remoto".into());

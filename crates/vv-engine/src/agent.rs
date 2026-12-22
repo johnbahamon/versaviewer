@@ -51,6 +51,9 @@ use vv_protocol::control::ControlMessage;
 use vv_protocol::signal::{ClientMessage, ServerMessage, rejection};
 use vv_transport::{ConnectionState, Peer, PeerEvent, Role, SignalingClient, TransportConfig};
 
+/// How often a session looks at whether the screen is still its to work on
+/// (see [`ControlMessage::ScreenBlocked`]).
+const SCREEN_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the server may take to confirm a registration.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a viewer has to prove the password after the agent's half of
@@ -649,9 +652,31 @@ async fn drive_session(
     // reach the viewer.
     let mut shared_clipboard: Option<clipboard::Worker> = None;
     let (copied_tx, mut copied_rx) = mpsc::unbounded_channel::<String>();
+    // The system may put a screen of its own in front (an elevation prompt,
+    // the sign-in screen) that this process cannot capture or control. The
+    // session goes on, and the viewer is told why its picture stands still.
+    let mut screen_blocked = false;
+    let mut screen_check = tokio::time::interval(SCREEN_CHECK_INTERVAL);
+    screen_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let reason = loop {
         tokio::select! {
+            _ = screen_check.tick() => {
+                let blocked = !vv_input::input_desktop_reachable();
+                if blocked != screen_blocked {
+                    screen_blocked = blocked;
+                    if blocked {
+                        tracing::info!("the system is showing a protected screen: nothing to capture or control until it is dismissed");
+                    } else {
+                        tracing::info!("the screen is back");
+                        // The picture the viewer kept is from before.
+                        keyframe.store(true, Ordering::Relaxed);
+                    }
+                    if control_open {
+                        let _ = peer.send_control(&ControlMessage::ScreenBlocked { blocked }).await;
+                    }
+                }
+            }
             _ = stop.changed() => {
                 let why = *stop.borrow();
                 if why != Stop::Local {
@@ -738,6 +763,9 @@ async fn drive_session(
                         let _ = peer.send_control(&ControlMessage::SessionInfo { reconnect }).await;
                         if let Some((width, height)) = screen {
                             let _ = peer.send_control(&ControlMessage::ScreenInfo { width, height }).await;
+                        }
+                        if screen_blocked {
+                            let _ = peer.send_control(&ControlMessage::ScreenBlocked { blocked: true }).await;
                         }
                         if shared_clipboard.is_none()
                             && let Some(source) = &config.clipboard
@@ -849,6 +877,15 @@ fn spawn_video(
         .name("vv-video".into())
         .spawn(move || {
             let mut dims = Some(dims);
+            // With a protected screen in front (see `SCREEN_CHECK_INTERVAL`)
+            // nothing can be opened yet. The session is told and waits;
+            // choosing a pipeline now would only pick the wrong one.
+            while !vv_input::input_desktop_reachable() {
+                if stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(SCREEN_CHECK_INTERVAL / 2);
+            }
             if options.gpu {
                 match vv_gpu::GpuPipeline::open(display, settings, options.encoder) {
                     Ok(pipeline) => {
@@ -1023,9 +1060,23 @@ fn run_cpu_pipeline(
 
     let init = (|| -> Result<_> {
         let backend = init_rx.recv().map_err(|_| anyhow!("capture thread died"))??;
-        let first = mailbox
-            .take(Duration::from_secs(3))
-            .ok_or_else(|| anyhow!("no initial frame from capturer"))?;
+        // The first picture can take as long as the screen takes to have
+        // one: a display that is asleep, or a protected screen that came up
+        // just now, show nothing yet. That is a wait, not a failure.
+        let asked = Instant::now();
+        let mut said_so = false;
+        let first = loop {
+            if let Some(frame) = mailbox.take(Duration::from_millis(250)) {
+                break frame;
+            }
+            if stop.load(Ordering::Relaxed) {
+                return Err(anyhow!("the session ended before the screen showed anything"));
+            }
+            if !said_so && asked.elapsed() >= Duration::from_secs(3) {
+                said_so = true;
+                tracing::info!("the screen has shown nothing yet (display asleep?); waiting for its first picture");
+            }
+        };
         let encoder = H264Encoder::new(first.width, first.height, settings)?;
         Ok((backend, encoder, first))
     })();
@@ -1285,9 +1336,26 @@ fn spawn_input(
                     return;
                 }
             };
+            // A session is something whoever is at the machine must be able
+            // to see, and there is nothing to capture from a display that
+            // has gone to sleep.
+            vv_input::wake_display();
+            // Input is refused for as long as the system shows a screen of
+            // its own, one event after another: say so once, not per event.
+            let mut refused = 0u32;
             for msg in rx {
-                if let Err(e) = vv_input::apply(injector.as_mut(), &msg) {
-                    tracing::warn!("input injection failed: {e:#}");
+                match vv_input::apply(injector.as_mut(), &msg) {
+                    Ok(_) if refused > 0 => {
+                        tracing::info!("input injection works again ({refused} events were refused)");
+                        refused = 0;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        if refused == 0 {
+                            tracing::warn!("input injection failed, and will stay quiet until it works again: {e:#}");
+                        }
+                        refused += 1;
+                    }
                 }
             }
             let _ = injector.release_all();

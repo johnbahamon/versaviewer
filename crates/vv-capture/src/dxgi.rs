@@ -6,6 +6,8 @@
 //!   handed to the encoder as-is (no per-pixel swizzle).
 //! * `DXGI_ERROR_ACCESS_LOST` (desktop switch, mode change, UAC prompt on the
 //!   secure desktop, full-screen app) recreates the duplication with backoff.
+//!   While the secure desktop is up that is refused, and simply tried again:
+//!   also when it is already up as the capturer opens.
 //! * Everything is released on drop — no background threads.
 //!
 //! Known limits (Phase 0/1): the mouse cursor is not composited (the viewer
@@ -15,7 +17,7 @@
 use crate::{Frame, PixelFormat, ScreenCapturer};
 use anyhow::{Context, Result, anyhow};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{E_ACCESSDENIED, HMODULE};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
@@ -65,6 +67,9 @@ pub struct DxgiCapturer {
     /// Recycled frame buffers (see [`ScreenCapturer::recycle`]).
     spare: Vec<Vec<u8>>,
 }
+
+/// How often a duplication that was refused is asked for again.
+const DUPLICATE_RETRY: Duration = Duration::from_millis(500);
 
 impl DxgiCapturer {
     /// Opens the output whose desktop origin is (`x`, `y`) — (0, 0) is the
@@ -141,7 +146,19 @@ impl DxgiCapturer {
                         retry_at: None,
                         spare: Vec::new(),
                     };
-                    capturer.duplicate().context("DuplicateOutput")?;
+                    if let Err(e) = capturer.duplicate() {
+                        let refused = e
+                            .downcast_ref::<windows::core::Error>()
+                            .is_some_and(|e| e.code() == E_ACCESSDENIED);
+                        if !refused {
+                            return Err(e).context("DuplicateOutput");
+                        }
+                        // The system is showing a screen of its own (an
+                        // elevation prompt, the sign-in screen). That is a
+                        // wait, not a failure: `acquire` keeps trying.
+                        tracing::info!("the desktop cannot be captured right now (protected screen); waiting");
+                        capturer.retry_at = Some(Instant::now() + DUPLICATE_RETRY);
+                    }
                     return Ok(capturer);
                 }
             }
@@ -216,7 +233,7 @@ impl DxgiCapturer {
             }
             if let Err(e) = self.duplicate() {
                 tracing::debug!("DuplicateOutput failed, will retry: {e:#}");
-                self.retry_at = Some(Instant::now() + Duration::from_millis(500));
+                self.retry_at = Some(Instant::now() + DUPLICATE_RETRY);
                 std::thread::sleep(timeout);
                 return Ok(None);
             }
