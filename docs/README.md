@@ -47,6 +47,7 @@ terminal desde la que se lanza).
 | `signaling-restart` | El agente se vuelve a registrar tras reiniciar el servidor; una sesión en curso lo sobrevive |
 | `reconnect-crash` | El viewer vuelve solo cuando el agente muere y arranca de nuevo (ADR-0010) |
 | `assisted` | Una sesión con consentimiento no se retoma sola |
+| `consent-withdrawn` | La pregunta de consentimiento que ya nadie espera se retira; un «sí» tardío no deja entrar a nadie |
 | `goodbye` | Cerrar el agente termina la sesión del viewer sin reintentos |
 | `self-test` | `vv-agent --self-test` pasa y escribe su informe |
 | `signaling-frozen` (lento) | El agente detecta un servidor que deja de responder y se recupera |

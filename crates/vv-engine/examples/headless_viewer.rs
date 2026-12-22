@@ -2,7 +2,11 @@
 //! a few seconds, sends a harmless mouse move, then disconnects.
 //!
 //! The mouse move does reach the agent's machine: where that is the desk
-//! someone is working at, `VV_SMOKE_NO_INPUT=1` leaves it out.
+//! someone is working at, `VV_SMOKE_NO_INPUT=1` leaves it out. To check the
+//! keyboard too, `VV_SMOKE_KEYS="KeyH KeyO KeyL KeyA"` types those keys first.
+//!
+//! `VV_SMOKE_SAVE_FRAME=<file.ppm>` writes the last decoded picture there, to
+//! look at what actually arrived.
 //!
 //! cargo run -p vv-engine --example headless_viewer -- ws://127.0.0.1:8080 <ID> <PASSWORD> [secs]
 //!
@@ -61,11 +65,14 @@ async fn main() -> anyhow::Result<()> {
     struct Stats {
         frames: u32,
         size: (u32, u32),
+        last: Option<Vec<u32>>,
         connected_at: Option<Instant>,
         ended: Option<String>,
     }
     let stats = Arc::new(Mutex::new(Stats::default()));
     let s = stats.clone();
+    let save_frame = std::env::var_os("VV_SMOKE_SAVE_FRAME");
+    let keep_frames = save_frame.is_some();
     let started = Instant::now();
     let handle = start_viewer(
         &tokio::runtime::Handle::current(),
@@ -94,6 +101,9 @@ async fn main() -> anyhow::Result<()> {
                     }
                     s.frames += 1;
                     s.size = (f.width, f.height);
+                    if keep_frames {
+                        s.last = Some(f.xrgb.clone());
+                    }
                 }
                 ViewerEvent::ScreenInfo { width, height } => println!("screen info {width}x{height}"),
                 ViewerEvent::Ended(r) => s.ended = Some(r),
@@ -114,11 +124,21 @@ async fn main() -> anyhow::Result<()> {
         if s.connected_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(secs)) {
             break;
         }
-        if Instant::now() > deadline {
+        if s.connected_at.is_none() && Instant::now() > deadline {
             anyhow::bail!("timed out waiting for connection");
         }
     }
     if std::env::var_os("VV_SMOKE_NO_INPUT").is_none() {
+        // Optional typing, by physical key ("KeyH KeyO KeyL KeyA"): it lands
+        // in whatever has the focus on the agent's machine.
+        if let Ok(keys) = std::env::var("VV_SMOKE_KEYS") {
+            for code in keys.split_whitespace() {
+                for down in [true, false] {
+                    handle.send(ControlMessage::Key { code: code.into(), down });
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            }
+        }
         handle.send(ControlMessage::MouseMove { x: 0.5, y: 0.5 });
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -128,6 +148,13 @@ async fn main() -> anyhow::Result<()> {
     let s = stats.lock().unwrap();
     let fps = s.frames as f32 / secs as f32;
     println!("RESULT frames={} size={}x{} avg_fps={fps:.1}", s.frames, s.size.0, s.size.1);
+    if let (Some(path), Some(pixels)) = (save_frame, &s.last) {
+        // Binary PPM: a header and three bytes per pixel.
+        let mut ppm = format!("P6\n{} {}\n255\n", s.size.0, s.size.1).into_bytes();
+        ppm.extend(pixels.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]));
+        std::fs::write(&path, ppm)?;
+        println!("last frame saved to {}", path.to_string_lossy());
+    }
     anyhow::ensure!(s.frames > 0, "no frames decoded");
     Ok(())
 }

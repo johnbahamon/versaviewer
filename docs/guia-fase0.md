@@ -97,6 +97,11 @@ $env:VV_UNATTENDED_PASSWORD = "una-contraseña-larga"
 # Pide la contraseña; en modo asistido el PC muestra un diálogo de consentimiento.
 ```
 
+El diálogo aparece encima de todo, pero puede no tomar el teclado si hay otra
+ventana activa: lo seguro es pulsar **Sí** con el mouse. Si el viewer deja de
+esperar (lo cierras, o pasan 90 s sin respuesta), el diálogo se cierra solo y
+la consola del agente lo indica.
+
 Controles:
 
 - El mouse y el teclado van al PC remoto mientras la ventana tiene el foco.

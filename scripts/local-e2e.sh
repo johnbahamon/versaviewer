@@ -40,6 +40,7 @@ stun-unreachable:fast:an unreachable STUN server does not delay the connection
 signaling-restart:fast:the agent re-registers after a server restart; a running session survives it
 reconnect-crash:fast:the viewer comes back by itself after the agent dies and restarts
 assisted:fast:a session that needed consent is not restarted by itself
+consent-withdrawn:fast:a consent question nobody waits for goes away; a late yes lets nobody in
 goodbye:fast:closing the agent ends the viewer session for good
 self-test:fast:vv-agent --self-test passes and writes its report
 signaling-frozen:slow:the agent notices a server that stops answering, and recovers
@@ -52,7 +53,7 @@ clipboard:clipboard:text is shared both ways, without echo and without leaking e
 PIDS=()        # every process this script started
 PROBLEMS=()    # what went wrong in the scenario that is running
 FAILED=()
-SIG='' AGENT='' VIEWER='' VIEWER_CODE='' DIR='' CLIPBOARD_SAVED=''
+SIG='' AGENT='' VIEWER='' VIEWER_CODE='' DIR='' CLIPBOARD_SAVED='' OTP=''
 
 strip_ansi() { sed -E $'s/\x1b\\[[0-9;]*m//g'; }
 count() { grep -c -- "$1" "$2" 2>/dev/null || true; }
@@ -114,6 +115,26 @@ start_agent() {
     check "the agent registered with the server" \
         wait_until 20 has_lines "$DIR/signaling.log" "agent $ID online" "$want"
 }
+
+# An agent that asks its user about every session, and whose user is this
+# script: answers go in with `answer`. Sets OTP to its one-time password.
+start_asking_agent() {
+    mkfifo "$DIR/answers"
+    "$AGENT_BIN" --server "$URL" --id "$ID" --no-clipboard <"$DIR/answers" >>"$DIR/agent.log" 2>&1 &
+    AGENT=$!
+    PIDS+=("$AGENT")
+    exec 9>"$DIR/answers"
+    check "the agent registered with the server" \
+        wait_until 20 has_lines "$DIR/signaling.log" "agent $ID online" 1
+    OTP=$(strip_ansi <"$DIR/agent.log" | sed -n -E 's/.*Contraseña:[[:space:]]+([^[:space:]]+).*/\1/p' | head -1)
+    check "the agent showed a one-time password" test -n "$OTP"
+}
+
+# asked <n>: the agent has put its consent question on screen n times. An
+# answer only counts once the question is there, so wait for it.
+asked() { wait_until 20 has_lines "$DIR/agent.log" '¿Permitir?' "$1"; }
+
+answer() { echo "$1" >&9; }
 
 # start_viewer <name> <seconds> [password]: in the background; output in <name>.out
 start_viewer() {
@@ -291,23 +312,38 @@ scenario_reconnect_freeze() {
         contains "$DIR/viewer.out" 'se perdió la conexión con el equipo remoto'
 }
 
+# The viewer gives up while the agent's user is still deciding. The question
+# must not stay behind: answered later, it would be a yes to nobody, or to
+# whoever asks next.
+scenario_consent_withdrawn() {
+    start_signaling
+    start_asking_agent
+    start_viewer impatient 60 "$OTP"
+    check "the agent asked its user" asked 1
+    kill "$VIEWER"
+    wait "$VIEWER" 2>/dev/null
+    check "the question was withdrawn when the viewer left" \
+        wait_until 10 contains "$DIR/agent.log" 'La solicitud de acceso se retiró'
+    answer s   # the yes that came too late
+    sleep 1
+
+    start_viewer viewer 3 "$OTP"
+    check "the next viewer is asked about too" asked 2
+    sleep 2
+    check "the late yes did not let the next viewer in" lacks "$DIR/viewer.out" '^connected after'
+    answer s
+    wait_viewer 30
+    expect_session viewer
+}
+
 # Consent per session: the one-time password rotates and someone would have
 # to accept again, so a dropped session must simply end.
 scenario_assisted() {
     start_signaling
-    mkfifo "$DIR/answers"
-    "$AGENT_BIN" --server "$URL" --id "$ID" --no-clipboard <"$DIR/answers" >>"$DIR/agent.log" 2>&1 &
-    AGENT=$!
-    PIDS+=("$AGENT")
-    exec 9>"$DIR/answers"
-    echo s >&9   # the answer to the consent prompt: sí
-    check "the agent registered with the server" \
-        wait_until 20 has_lines "$DIR/signaling.log" "agent $ID online" 1
-    local otp
-    otp=$(strip_ansi <"$DIR/agent.log" | sed -n -E 's/.*Contraseña:[[:space:]]+([^[:space:]]+).*/\1/p' | head -1)
-    check "the agent showed a one-time password" test -n "$otp"
-
-    VV_SMOKE_RECONNECT=120 start_viewer viewer 20 "$otp"
+    start_asking_agent
+    VV_SMOKE_RECONNECT=120 start_viewer viewer 20 "$OTP"
+    check "the agent asked its user" asked 1
+    answer s
     check "connected (consent given)" connected viewer
     sleep 3
     kill -9 "$AGENT"

@@ -1,14 +1,14 @@
 //! VersaViewer agent (Phase 0 CLI): makes this machine reachable for remote
 //! assistance. Run it on the Windows PC you want to control.
 
+mod consent;
 mod selftest;
 
 use anyhow::Result;
 use clap::Parser;
-#[cfg(not(windows))]
-use std::io::{BufRead, Write};
+use consent::LocalConsent;
 use std::sync::Arc;
-use vv_engine::agent::{AgentConfig, AgentEvent, ConsentPolicy, ConsentPrompt, ConsentRequest};
+use vv_engine::agent::{AgentConfig, AgentEvent, ConsentPolicy};
 use vv_engine::credentials::format_device_id;
 use vv_engine::{EncoderSettings, TransportConfig};
 
@@ -93,65 +93,6 @@ impl std::io::Write for ReportLog {
     }
 }
 
-struct LocalConsent;
-
-impl ConsentPrompt for LocalConsent {
-    fn ask(&self, request: &ConsentRequest) -> bool {
-        ask_consent(request)
-    }
-}
-
-/// What the session would also share, for the consent prompt.
-fn clipboard_notice(request: &ConsentRequest) -> &'static str {
-    if request.shares_clipboard {
-        "También recibirá el texto que usted copie durante la sesión (portapapeles)."
-    } else {
-        ""
-    }
-}
-
-#[cfg(windows)]
-fn ask_consent(request: &ConsentRequest) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IDYES, MB_ICONWARNING, MB_SETFOREGROUND, MB_SYSTEMMODAL, MB_TOPMOST, MB_YESNO,
-        MessageBoxW,
-    };
-    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let notice = clipboard_notice(request);
-    let text = wide(&format!(
-        "Un técnico solicita acceso remoto a este equipo.\n\n\
-         Podrá VER su pantalla y CONTROLAR el mouse y el teclado.\n\
-         {notice}{}\n\
-         ¿Desea permitir la conexión?",
-        if notice.is_empty() { "" } else { "\n" }
-    ));
-    let title = wide("VersaViewer — Solicitud de acceso remoto");
-    // SAFETY: both strings are NUL-terminated UTF-16 buffers that outlive the call.
-    let result = unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text.as_ptr(),
-            title.as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND | MB_SYSTEMMODAL,
-        )
-    };
-    result == IDYES
-}
-
-#[cfg(not(windows))]
-fn ask_consent(request: &ConsentRequest) -> bool {
-    println!("\n>>> Un técnico solicita acceso remoto (ver pantalla y controlar mouse/teclado).");
-    let notice = clipboard_notice(request);
-    if !notice.is_empty() {
-        println!(">>> {notice}");
-    }
-    print!(">>> ¿Permitir? [s/N]: ");
-    let _ = std::io::stdout().flush();
-    let mut line = String::new();
-    let _ = std::io::stdin().lock().read_line(&mut line);
-    matches!(line.trim().to_lowercase().as_str(), "s" | "si" | "sí" | "y" | "yes")
-}
-
 /// Visible session indicator. Phase 0: console title + banner.
 /// Phase 1: tray icon + always-on-top border overlay.
 fn set_indicator(active: bool) {
@@ -169,7 +110,7 @@ fn set_indicator(active: bool) {
     #[cfg(not(windows))]
     {
         print!("\x1b]0;{title}\x07");
-        let _ = std::io::stdout().flush();
+        let _ = std::io::Write::flush(&mut std::io::stdout());
     }
 }
 
@@ -305,6 +246,8 @@ async fn main() -> Result<()> {
     };
     if unattended {
         println!("  ⚠  Modo DESATENDIDO: las sesiones con la contraseña fija se aceptan sin preguntar.");
+    } else {
+        LocalConsent::prepare();
     }
 
     let closing = async {

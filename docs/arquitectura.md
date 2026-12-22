@@ -149,7 +149,7 @@ desatendido). Una sesión que requiere consentimiento no se retoma (ADR-0010).
 | La contraseña no sale de los equipos | ✅ Intercambio de clave autenticado (SPAKE2) y prueba mutua; el servidor la retransmite sin poder leerla (ADR-0011) |
 | Nadie en medio de la sesión | ✅ SDP firmado con la clave de sesión: una huella DTLS cambiada por el camino se detecta |
 | Protección contra fuerza bruta | ✅ Una contraseña por intento, sin comprobación fuera de línea. Agente: bloqueo exponencial tras 5 fallos. Servidor: límite de intentos por IP |
-| Consentimiento explícito | ✅ Diálogo nativo, siempre encima (Windows) |
+| Consentimiento explícito | ✅ Diálogo nativo, siempre encima (Windows). Se retira solo si el viewer deja de esperar la respuesta: lo que se acepta es siempre la solicitud que está en pantalla |
 | Indicador visible de sesión | ✅ Título de consola + banner (Fase 1: icono de bandeja + borde) |
 | Validación de mensajes | ✅ Esquema estricto en el servidor; solo los miembros de una sesión pueden enviarle SDP |
 | Liberación de input al terminar | ✅ `release_all` al cerrar la sesión o perder el foco |

@@ -12,7 +12,9 @@
 //! * Failed proofs are rate limited with exponential lockout (brute-force
 //!   protection): the exchange allows one password guess per attempt.
 //! * [`ConsentPolicy::Prompt`] (default) asks the local user to accept every
-//!   session; the OTP rotates after each session.
+//!   session; the OTP rotates after each session. A question nobody waits
+//!   for any more (the viewer gave up, the server went away) is withdrawn,
+//!   so that an answer always refers to the request that is on screen.
 //! * [`ConsentPolicy::Unattended`] skips the prompt but requires a
 //!   fixed password configured by the machine's owner.
 //! * Only one session at a time. While it is active the app is told via
@@ -77,12 +79,48 @@ pub struct ConsentRequest {
     pub session_id: String,
     /// The session would also share the clipboard (text), so say so.
     pub shares_clipboard: bool,
+    withdrawn: Arc<AtomicBool>,
+}
+
+impl ConsentRequest {
+    /// True once nobody is waiting for the answer any more: the viewer gave
+    /// up, or the connection to the server dropped. A prompt that is still
+    /// asking should take its question off the screen and return; whatever
+    /// it returns is then ignored.
+    pub fn is_withdrawn(&self) -> bool {
+        self.withdrawn.load(Ordering::Relaxed)
+    }
 }
 
 /// Asks the local user whether to accept a session. Blocking; called on a
-/// dedicated thread.
+/// dedicated thread. The question can lose its point while it is on screen:
+/// see [`ConsentRequest::is_withdrawn`].
 pub trait ConsentPrompt: Send + Sync + 'static {
     fn ask(&self, request: &ConsentRequest) -> bool;
+}
+
+/// The engine's end of a consent question that is on screen. Letting go of
+/// it without an answer, however that comes about, withdraws the question.
+struct PendingConsent {
+    withdrawn: Arc<AtomicBool>,
+    answered: bool,
+}
+
+impl PendingConsent {
+    fn new(session_id: &str, shares_clipboard: bool) -> (Self, ConsentRequest) {
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        let request =
+            ConsentRequest { session_id: session_id.to_owned(), shares_clipboard, withdrawn: withdrawn.clone() };
+        (Self { withdrawn, answered: false }, request)
+    }
+}
+
+impl Drop for PendingConsent {
+    fn drop(&mut self) {
+        if !self.answered {
+            self.withdrawn.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -131,7 +169,7 @@ enum Phase {
     /// to prove that it knows the password.
     AwaitingProof { session_id: String, key: SessionKey, deadline: tokio::time::Instant },
     /// Password proved; waiting for the local user's decision.
-    AwaitingConsent { session_id: String, key: SessionKey },
+    AwaitingConsent { session_id: String, key: SessionKey, pending: PendingConsent },
     /// Accepted; the viewer's signed SDP offer is due by `deadline`.
     AwaitingOffer { session_id: String, key: SessionKey, deadline: tokio::time::Instant },
     Active {
@@ -371,15 +409,13 @@ pub async fn run_agent_until(
                             ConsentPolicy::Prompt => {
                                 let prompt = prompt.clone();
                                 let tx = consent_tx.clone();
-                                let request = ConsentRequest {
-                                    session_id: session_id.clone(),
-                                    shares_clipboard: config.clipboard.is_some(),
-                                };
+                                let (pending, request) =
+                                    PendingConsent::new(&session_id, config.clipboard.is_some());
                                 tokio::task::spawn_blocking(move || {
                                     let accepted = prompt.ask(&request);
                                     let _ = tx.send((request.session_id, accepted));
                                 });
-                                phase = Phase::AwaitingConsent { session_id, key };
+                                phase = Phase::AwaitingConsent { session_id, key, pending };
                             }
                         }
                     }
@@ -442,9 +478,14 @@ pub async fn run_agent_until(
             }
             Some(msg) = outbound_rx.recv() => link.send(msg),
             Some((session_id, accepted)) = consent_rx.recv() => {
-                let key = match &phase {
-                    Phase::AwaitingConsent { session_id: s, key } if *s == session_id => key.clone(),
-                    _ => continue, // viewer gave up (or the connection dropped) meanwhile
+                let key = match &mut phase {
+                    Phase::AwaitingConsent { session_id: s, key, pending } if *s == session_id => {
+                        pending.answered = true;
+                        key.clone()
+                    }
+                    // The viewer gave up (or the connection dropped) meanwhile,
+                    // which also took the question off the screen.
+                    _ => continue,
                 };
                 if accepted {
                     link.send(ClientMessage::Accept {
