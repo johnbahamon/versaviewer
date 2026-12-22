@@ -1,0 +1,10 @@
+[package]
+name = "vv-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target."cfg(windows)".dependencies]
+tracing = "0.1.44"
+windows-sys = { version = "0.61.2", features = ["Win32_System_StationsAndDesktops", "Win32_System_Threading", "Win32_Foundation"] }

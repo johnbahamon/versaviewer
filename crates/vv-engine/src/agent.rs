@@ -662,7 +662,7 @@ async fn drive_session(
     let reason = loop {
         tokio::select! {
             _ = screen_check.tick() => {
-                let blocked = !vv_input::input_desktop_reachable();
+                let blocked = !vv_desktop::reachable();
                 if blocked != screen_blocked {
                     screen_blocked = blocked;
                     if blocked {
@@ -880,7 +880,7 @@ fn spawn_video(
             // With a protected screen in front (see `SCREEN_CHECK_INTERVAL`)
             // nothing can be opened yet. The session is told and waits;
             // choosing a pipeline now would only pick the wrong one.
-            while !vv_input::input_desktop_reachable() {
+            while !vv_desktop::reachable() {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }

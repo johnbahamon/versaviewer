@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+vv-desktop = { version = "0.1.0", path = "../vv-desktop" }
 anyhow = "1.0.104"
 bytes = "1.12.2"
 getrandom = "0.4.3"

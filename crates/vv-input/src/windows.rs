@@ -44,6 +44,8 @@ impl SendInputInjector {
     }
 
     fn send(inputs: &[INPUT]) -> Result<()> {
+        // Input goes to the desktop this thread is on: be on the visible one.
+        vv_desktop::follow();
         // SAFETY: `inputs` is a valid slice of initialized INPUT structs and
         // cbSize is the size of one element, as SendInput requires.
         let sent = unsafe {
@@ -135,21 +137,6 @@ impl InputInjector for SendInputInjector {
         self.pressed = PressedState::default();
         Ok(())
     }
-}
-
-/// See [`crate::input_desktop_reachable`]. The desktop that receives input
-/// can be opened by its own user, and by nobody but the system when it is
-/// the secure one.
-pub fn input_desktop_reachable() -> bool {
-    use windows_sys::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_READOBJECTS, OpenInputDesktop};
-    // SAFETY: no pointers go in; the handle that comes out is closed below.
-    let desktop = unsafe { OpenInputDesktop(0, 0, DESKTOP_READOBJECTS) };
-    if desktop.is_null() {
-        return false;
-    }
-    // SAFETY: a handle this function has just opened.
-    unsafe { CloseDesktop(desktop) };
-    true
 }
 
 /// See [`crate::wake_display`]: one pixel there and back.

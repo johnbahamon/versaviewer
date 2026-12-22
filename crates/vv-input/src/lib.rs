@@ -57,22 +57,6 @@ pub fn native_injector(bounds: DisplayBounds) -> Result<Box<dyn InputInjector>> 
     }
 }
 
-/// Whether the screen the user is looking at is one this process can work
-/// on. On Windows it is not while the system shows a screen of its own on a
-/// separate desktop (an elevation prompt, the sign-in screen, Ctrl+Alt+Del):
-/// a program running as the user can neither capture that desktop nor send
-/// input to it. Always true elsewhere.
-pub fn input_desktop_reachable() -> bool {
-    #[cfg(windows)]
-    {
-        windows::input_desktop_reachable()
-    }
-    #[cfg(not(windows))]
-    {
-        true
-    }
-}
-
 /// Turns the display back on if the system had put it to sleep, the way a
 /// nudge of the mouse does. A display that is off shows nothing to capture,
 /// and nothing to whoever is at the machine either. No-op outside Windows.

@@ -2,7 +2,11 @@
 //! assistance. Run it on the Windows PC you want to control.
 
 mod consent;
+#[cfg(windows)]
+mod indicator;
 mod selftest;
+#[cfg(windows)]
+mod service;
 
 use anyhow::Result;
 use clap::Parser;
@@ -23,7 +27,7 @@ const DEFAULT_LOG_FILTER: &str =
 #[command(name = "vv-agent", version, about = "VersaViewer agent: share this screen for remote assistance")]
 struct Cli {
     /// Signaling server URL, e.g. ws://192.168.1.20:8080
-    #[arg(short, long, env = "VV_SERVER", required_unless_present_any = ["probe", "list_displays", "self_test"])]
+    #[arg(short, long, env = "VV_SERVER", required_unless_present_any = ["probe", "list_displays", "self_test", "uninstall_service", "service_run", "service_worker"])]
     server: Option<String>,
     /// Fixed 9-digit device ID (random if omitted).
     #[arg(long, env = "VV_DEVICE_ID")]
@@ -78,6 +82,42 @@ struct Cli {
     /// Do not share the clipboard (text copied during a session) with the viewer.
     #[arg(long)]
     no_clipboard: bool,
+    /// Windows, as administrator: install the agent as a service that runs
+    /// with these same options from startup on, sign-in screen and elevation
+    /// prompts included. Needs --id and an unattended password.
+    #[arg(long, requires_all = ["id", "unattended_password"])]
+    install_service: bool,
+    /// Windows, as administrator: stop and remove the service.
+    #[arg(long)]
+    uninstall_service: bool,
+    /// How Windows starts the service.
+    #[arg(long, hide = true)]
+    service_run: bool,
+    /// How the service starts the agent: the event that tells it to stop...
+    #[arg(long, hide = true, requires = "service_parent")]
+    service_worker: Option<String>,
+    /// ...and the process ID of the service.
+    #[arg(long, hide = true)]
+    service_parent: Option<u32>,
+}
+
+/// The options to install the service with: the ones on the command line,
+/// plus those that came from environment variables it will not have.
+#[cfg(windows)]
+fn service_args() -> Vec<String> {
+    use clap::{CommandFactory, parser::ValueSource};
+    let command = Cli::command();
+    let matches = command.clone().get_matches();
+    let mut args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--install-service").collect();
+    for arg in command.get_arguments() {
+        let id = arg.get_id().as_str();
+        if matches.value_source(id) == Some(ValueSource::EnvVariable)
+            && let (Some(long), Ok(Some(value))) = (arg.get_long(), matches.try_get_one::<String>(id))
+        {
+            args.push(format!("--{long}={value}"));
+        }
+    }
+    args
 }
 
 /// Log writer for the self-test: every line also lands in the report file.
@@ -157,10 +197,35 @@ fn print_event(event: AgentEvent, unattended: bool) {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     vv_engine::agent::platform_init();
     let cli = Cli::parse();
+    if cli.install_service || cli.uninstall_service || cli.service_run {
+        #[cfg(windows)]
+        return if cli.service_run {
+            service::run()
+        } else if cli.uninstall_service {
+            service::uninstall()
+        } else {
+            service::install(&service_args())
+        };
+        #[cfg(not(windows))]
+        anyhow::bail!("el servicio solo existe en Windows");
+    }
+    run(cli)
+}
+
+#[tokio::main]
+async fn run(cli: Cli) -> Result<()> {
+    // Started by the service: the options are the ones it was installed with.
+    #[cfg(windows)]
+    let (cli, worker) = match (cli.service_worker, cli.service_parent) {
+        (Some(stop), Some(parent)) => {
+            let args = std::iter::once("vv-agent".to_owned()).chain(service::worker_args()?);
+            (Cli::try_parse_from(args)?, Some((stop, parent)))
+        }
+        (service_worker, service_parent) => (Cli { service_worker, service_parent, ..cli }, None),
+    };
     let log_filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into())
@@ -192,7 +257,20 @@ async fn main() -> Result<()> {
         std::process::exit(if passed { 0 } else { 1 });
     }
 
-    tracing_subscriber::fmt().with_env_filter(log_filter()).init();
+    #[cfg(windows)]
+    let to_file = worker.is_some();
+    #[cfg(not(windows))]
+    let to_file = false;
+    if to_file {
+        #[cfg(windows)]
+        tracing_subscriber::fmt()
+            .with_env_filter(log_filter())
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(service::worker_log()?))
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(log_filter()).init();
+    }
 
     if cli.probe {
         println!("VersaViewer agent {} — video probe", env!("CARGO_PKG_VERSION"));
@@ -251,13 +329,35 @@ async fn main() -> Result<()> {
     }
 
     let closing = async {
+        #[cfg(windows)]
+        match worker {
+            Some((stop, parent)) => service::worker_stop(stop, parent).await,
+            None => exit_requested().await,
+        }
+        #[cfg(not(windows))]
         exit_requested().await;
         println!("\n  Cerrando el agente...");
     };
     vv_engine::agent::run_agent_until(
         config,
         Arc::new(LocalConsent),
-        move |e| print_event(e, unattended),
+        {
+            #[cfg(windows)]
+            let banner = std::sync::Mutex::new(None);
+            move |e| {
+                #[cfg(windows)]
+                if to_file {
+                    match &e {
+                        AgentEvent::SessionStarted { .. } => {
+                            *banner.lock().unwrap() = Some(indicator::Banner::show());
+                        }
+                        AgentEvent::SessionEnded { .. } => *banner.lock().unwrap() = None,
+                        _ => {}
+                    }
+                }
+                print_event(e, unattended);
+            }
+        },
         closing,
     )
     .await?;

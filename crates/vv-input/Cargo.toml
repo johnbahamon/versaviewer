@@ -14,4 +14,5 @@ vv-protocol = { version = "0.1.0", path = "../vv-protocol" }
 enigo = "0.6.1"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_System_StationsAndDesktops", "Win32_Foundation"] }
+vv-desktop = { version = "0.1.0", path = "../vv-desktop" }
+windows-sys = { version = "0.61.2", features = ["Win32_UI_Input_KeyboardAndMouse", "Win32_Foundation"] }

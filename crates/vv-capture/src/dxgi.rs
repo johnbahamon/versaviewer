@@ -12,7 +12,8 @@
 //!
 //! Known limits (Phase 0/1): the mouse cursor is not composited (the viewer
 //! shows its own), rotated displays are sent unrotated, and the secure
-//! desktop (UAC/lock screen) is not visible to a user-session process.
+//! desktop (UAC/sign-in) is only visible to an agent running as the system
+//! (ADR-0013).
 
 use crate::{Frame, PixelFormat, ScreenCapturer};
 use anyhow::{Context, Result, anyhow};
@@ -75,6 +76,7 @@ impl DxgiCapturer {
     /// Opens the output whose desktop origin is (`x`, `y`) — (0, 0) is the
     /// primary display.
     pub fn open(x: i32, y: i32) -> Result<Self> {
+        vv_desktop::follow();
         // SAFETY: plain COM calls; all out-pointers are valid locals.
         unsafe {
             let factory: IDXGIFactory1 = CreateDXGIFactory1().context("CreateDXGIFactory1")?;
@@ -167,6 +169,8 @@ impl DxgiCapturer {
     }
 
     fn duplicate(&mut self) -> Result<()> {
+        // A duplication shows the desktop its thread is on.
+        vv_desktop::follow();
         // SAFETY: valid device/output owned by self.
         let dup = unsafe { self.output.DuplicateOutput(&self.device)? };
         // SAFETY: valid duplication interface.

@@ -6,8 +6,9 @@
     qué su imagen está quieta. Comprobada en Windows con UAC, Ctrl+Alt+Supr y
     la pantalla apagada; los casos con el equipo bloqueado no se repitieron
     tras el cambio (ver «Sin verificar»).
-  - **Parte 2, propuesta y sin implementar:** agente como servicio de Windows,
-    que es lo único que permite ver y controlar esas pantallas.
+  - **Parte 2, prototipo (2026-12-22):** agente como servicio de Windows, que
+    es lo único que permite ver y controlar esas pantallas. Funciona en la VM
+    con UAC y con el equipo bloqueado. No usar fuera de ella hasta decidir la separación de privilegios.
 
 ## Contexto
 Windows muestra en un escritorio aparte, el *escritorio seguro*, todo lo que
@@ -86,7 +87,7 @@ Comprobado en la VM con el agente nuevo:
 | Teclado y mouse del viewer durante el UAC | No llegan; un aviso en el registro en vez de cinco |
 | Pantalla apagada, sin bloquear | Conecta, primer frame a los 1,4 s, y la pantalla queda encendida |
 
-### Parte 2 (propuesta): agente como servicio de Windows
+### Parte 2 (prototipo): agente como servicio de Windows
 El escritorio seguro solo se abre a un proceso que corra como el sistema
 (`LocalSystem`). La forma habitual de conseguirlo, y la que se propone:
 
@@ -128,6 +129,31 @@ sesión), después 1, 5 y 6, y al final 4.
   justo lo que los antivirus bloquean; enlaza con las actualizaciones
   firmadas de la hoja de ruta.
 
+### Lo que hace el prototipo
+`vv-agent --install-service --server … --id …` (como administrador, con
+contraseña desatendida) y `vv-agent --uninstall-service`. Todo el agente corre
+como sistema (la opción simple). Cubre los puntos 1, 2, 3 y 6, y el 5 mirando
+cada segundo qué sesión está en la consola; falta el 4 (`SendSAS`).
+
+- El ejecutable se copia a `Program Files`, donde solo escriben los
+  administradores: un servicio de sistema en una carpeta editable regalaría el
+  equipo a cualquier usuario. Las opciones y la contraseña van en un archivo
+  que solo leen administradores y sistema, nunca en la línea de comandos.
+- Sin consola, el indicador es un rótulo siempre encima en el escritorio del
+  usuario. No se ve sobre el escritorio seguro.
+- Quien está delante ya no puede terminar la sesión cerrando una ventana: hay
+  que parar el servicio como administrador. **Hay que resolverlo antes de
+  usarlo de verdad.**
+- Solo acceso desatendido; el modo asistido sigue siendo sin instalar.
+
+Comprobado en la VM: el viewer ve el UAC, lo acepta con su teclado y la orden
+se ejecuta con nivel alto; el vídeo sigue al escritorio en los dos sentidos;
+el rótulo aparece y desaparece con la sesión; portapapeles en ambos sentidos;
+un usuario normal no puede leer la contraseña. Con el equipo bloqueado, una
+sesión nueva conecta en 1,2 s, se ve la pantalla del PIN y se inicia sesión
+escribiéndolo en `vv-viewer`. Si el agente muere, el servicio lo relanza en el
+mismo segundo.
+
 ## Alternativas descartadas como solución
 - **Ejecutar el agente «como administrador»:** permite controlar ventanas
   elevadas, pero el escritorio seguro sigue negado.
@@ -138,8 +164,8 @@ sesión), después 1, 5 y 6, y al final 4.
   protegida, y tampoco da acceso al escritorio seguro.
 
 ## Sin verificar
-- Todo lo de la parte 2: es diseño, no hay código.
-- Los casos con el equipo bloqueado tras el cambio. La cuenta de la VM es de
+- Del servicio: arranque con el equipo, cambio de usuario y desinstalar.
+- Los casos con el equipo bloqueado y el agente sin instalar (parte 1). La cuenta de la VM es de
   Microsoft y desbloquearla exige a su dueño un código cada vez. El inicio de
   sesión usa el mismo mecanismo que el UAC, que sí se probó; la cortina con la
   pantalla apagada depende de que el toque de mouse la despierte también
