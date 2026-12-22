@@ -116,7 +116,15 @@ pub fn install(args: &[String]) -> Result<()> {
     let exe = dir.join("vv-agent.exe");
     let source = std::env::current_exe()?;
     if source != exe {
-        std::fs::copy(&source, &exe).with_context(|| format!("copiando el agente a {}", dir.display()))?;
+        // A service counts as stopped a moment before its process is gone,
+        // and Windows does not let a running executable be replaced.
+        let started = Instant::now();
+        while let Err(e) = std::fs::copy(&source, &exe) {
+            if started.elapsed() > STOP_TIMEOUT * 2 {
+                return Err(e).with_context(|| format!("copiando el agente a {}", dir.display()));
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
     }
     write_private(&config_file()?, &args.join("\n"))?;
 

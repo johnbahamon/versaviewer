@@ -135,7 +135,8 @@ pub enum AgentEvent {
     /// or the connection dropped. The agent tries again in `retry_in`.
     Offline { reason: String, retry_in: Duration },
     /// A remote session is now active (show a visible indicator!).
-    SessionStarted { session_id: String },
+    /// `ender` lets the person at this device end just this session.
+    SessionStarted { session_id: String, ender: SessionEnder },
     SessionEnded { session_id: String, reason: String },
     /// The one-time password changed (after each session in Prompt mode).
     PasswordChanged { password: String },
@@ -156,8 +157,20 @@ pub struct AgentConfig {
 
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
 
+/// Ends one session from this side. The viewer is told goodbye, so it does
+/// not come back by itself; the agent stays available for the next session.
+#[derive(Debug, Clone)]
+pub struct SessionEnder(watch::Sender<Stop>);
+
+impl SessionEnder {
+    pub fn end(&self) {
+        // Fails only if the session is already over.
+        let _ = self.0.send(Stop::Local);
+    }
+}
+
 /// Tells a running session to end, and how.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stop {
     No,
     /// The other side is gone or has ended it: just clean up.
@@ -455,7 +468,10 @@ pub async fn run_agent_until(
                             let _ = outbound.send(ClientMessage::Hangup { session_id: id.clone() });
                             let _ = ended.send((id, reason));
                         });
-                        on_event(AgentEvent::SessionStarted { session_id: session_id.clone() });
+                        on_event(AgentEvent::SessionStarted {
+                            session_id: session_id.clone(),
+                            ender: SessionEnder(stop_tx.clone()),
+                        });
                         phase = Phase::Active { session_id, stop: stop_tx, candidates: candidates_tx };
                     }
                     ServerMessage::Candidate { session_id, candidate } => match &phase {

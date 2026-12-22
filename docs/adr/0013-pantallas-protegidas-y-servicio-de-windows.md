@@ -141,9 +141,10 @@ cada segundo qué sesión está en la consola; falta el 4 (`SendSAS`).
   que solo leen administradores y sistema, nunca en la línea de comandos.
 - Sin consola, el indicador es un rótulo siempre encima en el escritorio del
   usuario. No se ve sobre el escritorio seguro.
-- Quien está delante ya no puede terminar la sesión cerrando una ventana: hay
-  que parar el servicio como administrador. **Hay que resolverlo antes de
-  usarlo de verdad.**
+- El rótulo lleva un botón «Terminar» para que quien está delante corte la
+  sesión sin ser administrador. El viewer se despide y no vuelve solo, pero
+  quien tenga la contraseña puede conectarse otra vez a mano: para impedirlo
+  hay que parar el servicio.
 - Solo acceso desatendido; el modo asistido sigue siendo sin instalar.
 
 Comprobado en la VM: el viewer ve el UAC, lo acepta con su teclado y la orden
@@ -152,7 +153,9 @@ el rótulo aparece y desaparece con la sesión; portapapeles en ambos sentidos;
 un usuario normal no puede leer la contraseña. Con el equipo bloqueado, una
 sesión nueva conecta en 1,2 s, se ve la pantalla del PIN y se inicia sesión
 escribiéndolo en `vv-viewer`. Si el agente muere, el servicio lo relanza en el
-mismo segundo.
+mismo segundo. «Terminar» acaba la sesión y la siguiente funciona. Instalar
+encima de un servicio en marcha despide al viewer y lo actualiza (el
+ejecutable sigue en uso un instante tras detenerse: se reintenta la copia).
 
 ## Alternativas descartadas como solución
 - **Ejecutar el agente «como administrador»:** permite controlar ventanas

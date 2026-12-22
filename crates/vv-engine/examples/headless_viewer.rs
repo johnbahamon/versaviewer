@@ -4,6 +4,8 @@
 //! The mouse move does reach the agent's machine: where that is the desk
 //! someone is working at, `VV_SMOKE_NO_INPUT=1` leaves it out. To check the
 //! keyboard too, `VV_SMOKE_KEYS="KeyH KeyO KeyL KeyA"` types those keys first.
+//! `VV_SMOKE_CLICK=0.5,0.5` left-clicks there (fractions of the screen) and
+//! says whether that ended the session.
 //!
 //! `VV_SMOKE_SAVE_FRAME=<file.ppm>` writes the last decoded picture there, to
 //! look at what actually arrived. With `VV_SMOKE_SAVE_EVERY=<seconds>` too,
@@ -161,7 +163,20 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        handle.send(ControlMessage::MouseMove { x: 0.5, y: 0.5 });
+        let click = std::env::var("VV_SMOKE_CLICK").ok().and_then(|at| {
+            let (x, y) = at.split_once(',')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        });
+        let (x, y) = click.unwrap_or((0.5, 0.5));
+        handle.send(ControlMessage::MouseMove { x, y });
+        if click.is_some() {
+            for down in [true, false] {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                handle.send(ControlMessage::MouseButton { button: vv_protocol::control::MouseButton::Left, down });
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            println!("after the click: ended = {:?}", stats.lock().unwrap().ended);
+        }
     }
     tokio::time::sleep(Duration::from_millis(200)).await;
     handle.disconnect();

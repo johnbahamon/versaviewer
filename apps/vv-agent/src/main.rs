@@ -177,7 +177,7 @@ fn print_event(event: AgentEvent, unattended: bool) {
                 retry_in.as_secs().max(1)
             );
         }
-        AgentEvent::SessionStarted { session_id } => {
+        AgentEvent::SessionStarted { session_id, .. } => {
             set_indicator(true);
             println!("\n  ██ SESIÓN REMOTA ACTIVA ██  ({session_id})");
             println!("  Un técnico está viendo y controlando este equipo.");
@@ -348,8 +348,9 @@ async fn run(cli: Cli) -> Result<()> {
                 #[cfg(windows)]
                 if to_file {
                     match &e {
-                        AgentEvent::SessionStarted { .. } => {
-                            *banner.lock().unwrap() = Some(indicator::Banner::show());
+                        AgentEvent::SessionStarted { ender, .. } => {
+                            let ender = ender.clone();
+                            *banner.lock().unwrap() = Some(indicator::Banner::show(move || ender.end()));
                         }
                         AgentEvent::SessionEnded { .. } => *banner.lock().unwrap() = None,
                         _ => {}
