@@ -7,6 +7,8 @@
 //! * [`auth`] — the password proof between the two, which the signaling
 //!   server relays but cannot read.
 //! * [`clipboard`] — text clipboard sharing between the two.
+//! * [`desktop`] — what a session needs of the machine; [`split`] serves it
+//!   from another process.
 //! * [`selftest`] — both sides in one process, to check a machine's video
 //!   pipeline without a second device.
 //!
@@ -17,8 +19,10 @@ pub mod auth;
 mod backoff;
 pub mod clipboard;
 pub mod credentials;
+pub mod desktop;
 mod refine;
 pub mod selftest;
+pub mod split;
 pub mod viewer;
 
 pub use clipboard::{ClipboardSource, system_clipboard};

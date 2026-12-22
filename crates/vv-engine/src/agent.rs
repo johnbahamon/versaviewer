@@ -36,7 +36,7 @@
 
 use crate::auth::{self, Party, SessionKey};
 use crate::backoff::Backoff;
-use crate::clipboard::{self, ClipboardSource};
+use crate::desktop::{self, Event, SCREEN_CHECK_INTERVAL};
 use crate::credentials::{self, AttemptLimiter};
 use crate::refine::Refiner;
 use anyhow::{Result, anyhow};
@@ -51,9 +51,6 @@ use vv_protocol::control::ControlMessage;
 use vv_protocol::signal::{ClientMessage, ServerMessage, rejection};
 use vv_transport::{ConnectionState, Peer, PeerEvent, Role, SignalingClient, TransportConfig};
 
-/// How often a session looks at whether the screen is still its to work on
-/// (see [`ControlMessage::ScreenBlocked`]).
-const SCREEN_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 /// How long the server may take to confirm a registration.
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a viewer has to prove the password after the agent's half of
@@ -147,12 +144,11 @@ pub struct AgentConfig {
     pub signaling_url: String,
     pub device_id: Option<String>,
     pub transport: TransportConfig,
-    pub encoder: EncoderSettings,
-    pub display: Option<usize>,
     pub consent: ConsentPolicy,
-    pub video: VideoOptions,
-    /// Clipboard to share with the viewer during a session; `None` shares none.
-    pub clipboard: Option<ClipboardSource>,
+    /// The desktop to share, usually [`desktop::local`].
+    pub desktop: desktop::Source,
+    /// Whether it shares the clipboard, for the consent request.
+    pub shares_clipboard: bool,
 }
 
 type EventSink = Arc<dyn Fn(AgentEvent) + Send + Sync>;
@@ -426,7 +422,7 @@ pub async fn run_agent_until(
                                 let prompt = prompt.clone();
                                 let tx = consent_tx.clone();
                                 let (pending, request) =
-                                    PendingConsent::new(&session_id, config.clipboard.is_some());
+                                    PendingConsent::new(&session_id, config.shares_clipboard);
                                 tokio::task::spawn_blocking(move || {
                                     let accepted = prompt.ask(&request);
                                     let _ = tx.send((request.session_id, accepted));
@@ -639,120 +635,65 @@ async fn drive_session(
         sdp: answer,
     });
 
-    let (input_tx, input_thread) = spawn_input(config.display)?;
-
-    let stop_capture = Arc::new(AtomicBool::new(false));
-    let keyframe = Arc::new(AtomicBool::new(true));
-    // Video is only encoded/sent once DTLS-SRTP is up; before that every RTP
-    // packet would be dropped by the stack (and logged).
-    let connected = Arc::new(AtomicBool::new(false));
-    let (frames_tx, mut frames_rx) = mpsc::channel::<(EncodedFrame, Duration)>(2);
-    let (dims_tx, mut dims_rx) = tokio::sync::oneshot::channel();
-    let capture = spawn_video(
-        config.display,
-        config.encoder,
-        config.video,
-        frames_tx,
-        keyframe.clone(),
-        connected.clone(),
-        stop_capture.clone(),
-        dims_tx,
-    );
-
+    let desktop::Session { commands, events: mut desktop_events, worker } = (config.desktop)()?;
+    // Fails only if the desktop is gone, which its events also tell.
+    let ask = |command| {
+        let _ = commands.send(command);
+    };
+    let mut connected = false;
     // Encoded size, once the video pipeline is up. The viewer is told as soon
     // as both this and the control channel exist, whichever comes last.
     let mut screen: Option<(u32, u32)> = None;
-    let mut control_open = false;
-    let mut frames_open = true;
-    // Started when the control channel opens: only from then on can a copy
-    // reach the viewer.
-    let mut shared_clipboard: Option<clipboard::Worker> = None;
-    let (copied_tx, mut copied_rx) = mpsc::unbounded_channel::<String>();
-    // The system may put a screen of its own in front (an elevation prompt,
-    // the sign-in screen) that this process cannot capture or control. The
-    // session goes on, and the viewer is told why its picture stands still.
     let mut screen_blocked = false;
-    let mut screen_check = tokio::time::interval(SCREEN_CHECK_INTERVAL);
-    screen_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut control_open = false;
 
     let reason = loop {
         tokio::select! {
-            _ = screen_check.tick() => {
-                let blocked = !vv_desktop::reachable();
-                if blocked != screen_blocked {
-                    screen_blocked = blocked;
-                    if blocked {
-                        tracing::info!("the system is showing a protected screen: nothing to capture or control until it is dismissed");
-                    } else {
-                        tracing::info!("the screen is back");
-                        // The picture the viewer kept is from before.
-                        keyframe.store(true, Ordering::Relaxed);
-                    }
-                    if control_open {
-                        let _ = peer.send_control(&ControlMessage::ScreenBlocked { blocked }).await;
-                    }
-                }
-            }
             _ = stop.changed() => {
                 let why = *stop.borrow();
                 if why != Stop::Local {
                     break "ended by viewer".to_string();
                 }
-                let _ = peer.send_control(&ControlMessage::Bye).await;
-                // The viewer hangs up as soon as it reads the goodbye. Waiting
-                // for that is how we know it arrived before the connection
-                // is torn down (a goodbye that is lost looks like a drop).
-                let hung_up = async {
-                    loop {
-                        match events.recv().await {
-                            None
-                            | Some(PeerEvent::ControlClosed)
-                            | Some(PeerEvent::State(ConnectionState::Closed | ConnectionState::Failed)) => break,
-                            Some(_) => {}
-                        }
-                    }
-                };
-                if tokio::time::timeout(GOODBYE_TIMEOUT, hung_up).await.is_err() {
-                    tracing::debug!("the viewer did not hang up after the goodbye");
-                }
+                say_goodbye(peer, &mut events).await;
                 break "ended on this device".to_string();
             }
-            dims = &mut dims_rx, if screen.is_none() => match dims {
-                Ok(Ok((width, height))) => {
-                    screen = Some((width, height));
-                    if control_open {
-                        let _ = peer.send_control(&ControlMessage::ScreenInfo { width, height }).await;
-                    }
-                }
-                Ok(Err(e)) => break format!("error: {e:#}"),
-                Err(_) => break "error: capture thread died".to_string(),
-            },
             Some(candidate) = remote_candidates.recv() => {
                 if let Err(e) = peer.add_remote_candidate(&candidate).await {
                     tracing::warn!("remote ICE candidate ignored: {e:#}");
                 }
             }
-            Some(text) = copied_rx.recv() => {
-                if let Err(e) = peer.send_control(&ControlMessage::Clipboard { text }).await {
-                    tracing::warn!("clipboard text not sent: {e:#}");
-                }
-            }
-            frame = frames_rx.recv(), if frames_open => {
-                let Some((frame, duration)) = frame else {
-                    if screen.is_none() {
-                        // The pipeline never started: its error arrives on `dims_rx`.
-                        frames_open = false;
-                        continue;
+            event = desktop_events.recv() => match event {
+                None | Some(Event::VideoStopped) => break "screen capture stopped".to_string(),
+                Some(Event::Screen(Err(e))) => break format!("error: {e}"),
+                Some(Event::Screen(Ok((width, height)))) => {
+                    screen = Some((width, height));
+                    if control_open {
+                        let _ = peer.send_control(&ControlMessage::ScreenInfo { width, height }).await;
                     }
-                    break "screen capture stopped".to_string();
-                };
-                if !connected.load(Ordering::Relaxed) {
-                    continue; // encoded before the handshake finished; IDR follows on connect
                 }
-                if let Err(e) = peer.send_video_frame(frame.data, duration).await {
-                    tracing::debug!("video send failed: {e}");
+                Some(Event::Frame(frame, duration)) => {
+                    // Before that every RTP packet would be dropped by the
+                    // stack (and logged); an IDR follows on connect.
+                    if connected && let Err(e) = peer.send_video_frame(frame.data, duration).await {
+                        tracing::debug!("video send failed: {e}");
+                    }
                 }
-            }
+                Some(Event::Blocked(blocked)) => {
+                    screen_blocked = blocked;
+                    if control_open {
+                        let _ = peer.send_control(&ControlMessage::ScreenBlocked { blocked }).await;
+                    }
+                }
+                Some(Event::Copied(text)) => {
+                    if let Err(e) = peer.send_control(&ControlMessage::Clipboard { text }).await {
+                        tracing::warn!("clipboard text not sent: {e:#}");
+                    }
+                }
+                Some(Event::EndRequested) => {
+                    say_goodbye(peer, &mut events).await;
+                    break "ended on this device".to_string();
+                }
+            },
             evt = events.recv() => {
                 let Some(evt) = evt else { break "connection closed".to_string() };
                 match evt {
@@ -764,8 +705,8 @@ async fn drive_session(
                     }
                     PeerEvent::State(ConnectionState::Connected) => {
                         tracing::info!("session {session_id}: peer connected");
-                        keyframe.store(true, Ordering::Relaxed);
-                        connected.store(true, Ordering::Relaxed);
+                        connected = true;
+                        ask(desktop::Command::Connected);
                     }
                     PeerEvent::State(s @ (ConnectionState::Failed | ConnectionState::Closed)) => {
                         break format!("connection {s}");
@@ -783,50 +724,49 @@ async fn drive_session(
                         if screen_blocked {
                             let _ = peer.send_control(&ControlMessage::ScreenBlocked { blocked: true }).await;
                         }
-                        if shared_clipboard.is_none()
-                            && let Some(source) = &config.clipboard
-                        {
-                            shared_clipboard = Some(clipboard::Worker::spawn(
-                                source.clone(),
-                                clipboard::Mode::Watch,
-                                copied_tx.clone(),
-                            ));
-                        }
+                        // Only from now on can a copy reach the viewer.
+                        ask(desktop::Command::ShareClipboard);
                     }
                     PeerEvent::ControlClosed => break "control channel closed".to_string(),
-                    PeerEvent::Control(ControlMessage::RequestKeyframe) => {
-                        keyframe.store(true, Ordering::Relaxed);
-                    }
+                    PeerEvent::Control(ControlMessage::RequestKeyframe) => ask(desktop::Command::Keyframe),
                     PeerEvent::Control(ControlMessage::Bye) => break "ended by viewer".to_string(),
-                    PeerEvent::Control(ControlMessage::Clipboard { text }) => match &shared_clipboard {
-                        Some(clipboard) => clipboard.remote(text),
-                        None => tracing::debug!("clipboard text ignored: sharing is off"),
-                    },
-                    PeerEvent::Control(msg) => {
-                        if input_tx.send(msg).is_err() {
-                            break "input thread stopped".to_string();
-                        }
+                    PeerEvent::Control(ControlMessage::Clipboard { text }) => {
+                        ask(desktop::Command::Clipboard(text));
                     }
+                    PeerEvent::Control(msg) => ask(desktop::Command::Input(msg)),
                     _ => {}
                 }
             }
         }
     };
 
-    stop_capture.store(true, Ordering::Relaxed);
-    drop(frames_rx);
-    drop(input_tx); // input thread releases held keys and exits
-    let clipboard_thread = shared_clipboard.map(clipboard::Worker::stop);
+    // Ends the desktop's side: held keys are released, capture stops.
+    drop(commands);
+    drop(desktop_events);
     peer.close().await;
-    let _ = tokio::task::spawn_blocking(move || {
-        let _ = capture.join();
-        let _ = input_thread.join();
-        if let Some(thread) = clipboard_thread {
-            let _ = thread.join();
-        }
-    })
-    .await;
+    let _ = tokio::task::spawn_blocking(move || worker.join()).await;
     Ok(reason)
+}
+
+/// Tells the viewer that this side is ending the session on purpose. It
+/// hangs up as soon as it reads that, and waiting for it is how we know the
+/// goodbye arrived before the connection is torn down (one that is lost
+/// looks like a drop).
+async fn say_goodbye(peer: &mut Peer, events: &mut mpsc::UnboundedReceiver<PeerEvent>) {
+    let _ = peer.send_control(&ControlMessage::Bye).await;
+    let hung_up = async {
+        loop {
+            match events.recv().await {
+                None
+                | Some(PeerEvent::ControlClosed)
+                | Some(PeerEvent::State(ConnectionState::Closed | ConnectionState::Failed)) => break,
+                Some(_) => {}
+            }
+        }
+    };
+    if tokio::time::timeout(GOODBYE_TIMEOUT, hung_up).await.is_err() {
+        tracing::debug!("the viewer did not hang up after the goodbye");
+    }
 }
 
 /// Latest-frame mailbox between the capture and encode threads. Holding at
@@ -879,20 +819,19 @@ impl Default for VideoOptions {
 /// Starts the video thread: the GPU pipeline when available, otherwise (or
 /// if it fails mid-session) the CPU pipeline.
 #[allow(clippy::too_many_arguments)]
-fn spawn_video(
+pub(crate) fn spawn_video(
     display: Option<usize>,
     settings: EncoderSettings,
     options: VideoOptions,
-    frames: mpsc::Sender<(EncodedFrame, Duration)>,
+    frames: mpsc::Sender<Event>,
     keyframe: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    dims: tokio::sync::oneshot::Sender<Result<(u32, u32)>>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::Builder::new()
         .name("vv-video".into())
         .spawn(move || {
-            let mut dims = Some(dims);
+            let mut announce = true;
             // With a protected screen in front (see `SCREEN_CHECK_INTERVAL`)
             // nothing can be opened yet. The session is told and waits;
             // choosing a pipeline now would only pick the wrong one.
@@ -914,9 +853,8 @@ fn spawn_video(
                             encoded = format!("{}x{}", info.encoded.0, info.encoded.1),
                             "video pipeline ready"
                         );
-                        if let Some(d) = dims.take() {
-                            let _ = d.send(Ok(info.encoded));
-                        }
+                        announce = false;
+                        let _ = frames.blocking_send(Event::Screen(Ok(info.encoded)));
                         match run_gpu_pipeline(pipeline, settings, &frames, &keyframe, &connected, &stop) {
                             Ok(()) => return,
                             Err(e) => tracing::warn!("GPU video pipeline failed, switching to CPU: {e:#}"),
@@ -926,7 +864,8 @@ fn spawn_video(
                     Err(e) => tracing::info!("GPU video pipeline unavailable, using CPU: {e:#}"),
                 }
             }
-            run_cpu_pipeline(display, settings, frames, keyframe, connected, stop, dims);
+            run_cpu_pipeline(display, settings, frames.clone(), keyframe, connected, stop, announce);
+            let _ = frames.blocking_send(Event::VideoStopped);
         })
         .expect("spawning video thread")
 }
@@ -936,7 +875,7 @@ fn spawn_video(
 fn run_gpu_pipeline(
     mut pipeline: vv_gpu::GpuPipeline,
     settings: EncoderSettings,
-    frames: &mpsc::Sender<(EncodedFrame, Duration)>,
+    frames: &mpsc::Sender<Event>,
     keyframe: &AtomicBool,
     connected: &AtomicBool,
     stop: &AtomicBool,
@@ -983,7 +922,7 @@ fn run_gpu_pipeline(
         last_encode = started;
         stats.add(&pipeline.last_timings(), &produced);
         for frame in produced {
-            if frames.blocking_send((frame, duration)).is_err() {
+            if frames.blocking_send(Event::Frame(frame, duration)).is_err() {
                 return Ok(());
             }
         }
@@ -1052,11 +991,12 @@ impl GpuStats {
 fn run_cpu_pipeline(
     display: Option<usize>,
     settings: EncoderSettings,
-    frames: mpsc::Sender<(EncodedFrame, Duration)>,
+    frames: mpsc::Sender<Event>,
     keyframe: Arc<AtomicBool>,
     connected: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
-    dims: Option<tokio::sync::oneshot::Sender<Result<(u32, u32)>>>,
+    // Not if the GPU pipeline has already told the screen size.
+    announce: bool,
 ) {
     let interval = Duration::from_secs_f32(1.0 / settings.max_fps.max(1.0));
     let mailbox = Arc::new(Mailbox { slot: Mutex::new(None), ready: Condvar::new() });
@@ -1098,17 +1038,16 @@ fn run_cpu_pipeline(
     })();
     let (backend, mut encoder, mut last) = match init {
         Ok(v) => {
-            if let Some(dims) = dims {
-                let _ = dims.send(Ok(v.1.dimensions()));
+            if announce {
+                let _ = frames.blocking_send(Event::Screen(Ok(v.1.dimensions())));
             }
             v
         }
         Err(e) => {
-            match dims {
-                Some(dims) => {
-                    let _ = dims.send(Err(e));
-                }
-                None => tracing::error!("CPU video pipeline failed: {e:#}"),
+            if announce {
+                let _ = frames.blocking_send(Event::Screen(Err(format!("{e:#}"))));
+            } else {
+                tracing::error!("CPU video pipeline failed: {e:#}");
             }
             stop.store(true, Ordering::Relaxed);
             let _ = capture_thread.join();
@@ -1206,7 +1145,7 @@ fn run_cpu_pipeline(
                 stats.bytes += encoded.data.len();
                 // Blocking send = backpressure. Dropping encoded frames
                 // would break the H.264 reference chain.
-                if frames.blocking_send((encoded, duration)).is_err() {
+                if frames.blocking_send(Event::Frame(encoded, duration)).is_err() {
                     break;
                 }
             }
@@ -1324,7 +1263,7 @@ impl Stats {
 }
 
 /// Input injection on a dedicated thread (injectors are thread-affine).
-fn spawn_input(
+pub(crate) fn spawn_input(
     display: Option<usize>,
 ) -> Result<(std::sync::mpsc::Sender<ControlMessage>, std::thread::JoinHandle<()>)> {
     let displays = vv_capture::list_displays()?;

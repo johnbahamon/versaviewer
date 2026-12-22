@@ -38,11 +38,14 @@ pub fn config(url: String) -> AgentConfig {
         signaling_url: url,
         device_id: Some(DEVICE_ID.into()),
         transport: TransportConfig { ice_servers: vec![], ..Default::default() },
-        encoder: EncoderSettings::default(),
-        display: None,
         consent: ConsentPolicy::Unattended { password: PASSWORD.into() },
-        video: VideoOptions::default(),
-        clipboard: None,
+        desktop: vv_engine::desktop::local(vv_engine::desktop::Options {
+            display: None,
+            encoder: EncoderSettings::default(),
+            video: VideoOptions::default(),
+            clipboard: None,
+        }),
+        shares_clipboard: false,
     }
 }
 

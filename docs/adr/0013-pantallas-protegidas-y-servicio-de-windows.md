@@ -8,7 +8,8 @@
     tras el cambio (ver «Sin verificar»).
   - **Parte 2, prototipo (2026-12-22):** agente como servicio de Windows, que
     es lo único que permite ver y controlar esas pantallas. Funciona en la VM
-    con UAC y con el equipo bloqueado. No usar fuera de ella hasta decidir la separación de privilegios.
+    con UAC y con el equipo bloqueado. Lo expuesto a la red corre sin privilegios. Antes de
+    usarlo en un equipo real falta probar la tubería GPU y firmar el ejecutable.
 
 ## Contexto
 Windows muestra en un escritorio aparte, el *escritorio seguro*, todo lo que
@@ -115,14 +116,8 @@ Orden propuesto: 2 y 3 juntos primero (son los que resuelven UAC y el inicio de
 sesión), después 1, 5 y 6, y al final 4.
 
 ### Lo que hay que decidir antes de implementarla
-- **Cuánto código corre como sistema.** Lo más simple es que todo el agente
-  (red, WebRTC, códec) corra como sistema en la sesión del usuario. Lo más
-  prudente es separar: red y códec sin privilegios, y un proceso mínimo con
-  privilegios solo para capturar e inyectar. Lo segundo cuesta bastante más
-  (los frames tienen que cruzar entre procesos sin copias) y toca la ruta
-  crítica de rendimiento. Propuesta: empezar por lo simple, con la costura
-  entre «sesión» y «captura/entrada» ya separada en el código para poder
-  partirlo después.
+- **Cuánto código corre como sistema.** Resuelto: ver «Separación de
+  privilegios».
 - **Quién muestra el consentimiento.** En modo asistido el diálogo debe
   seguir saliendo en el escritorio del usuario, nunca en el seguro.
 - **Firma del ejecutable.** Un servicio sin firmar que captura la pantalla es
@@ -131,8 +126,7 @@ sesión), después 1, 5 y 6, y al final 4.
 
 ### Lo que hace el prototipo
 `vv-agent --install-service --server … --id …` (como administrador, con
-contraseña desatendida) y `vv-agent --uninstall-service`. Todo el agente corre
-como sistema (la opción simple). Cubre los puntos 1, 2, 3 y 6, y el 5 mirando
+contraseña desatendida) y `vv-agent --uninstall-service`. Cubre los puntos 1, 2, 3 y 6, y el 5 mirando
 cada segundo qué sesión está en la consola; falta el 4 (`SendSAS`).
 
 - El ejecutable se copia a `Program Files`, donde solo escriben los
@@ -160,6 +154,43 @@ Tras reiniciar el equipo el agente está disponible a los 29 s sin que nadie
 inicie sesión; se entra con el PIN desde el viewer sin que la sesión se corte.
 Desinstalar despide al viewer y borra el servicio y la contraseña (quedan el
 ejecutable y los registros en `Program Files`).
+
+### Separación de privilegios (2026-12-22)
+El servicio mantiene una pareja de procesos y relanza los dos si uno termina:
+
+| | Escritorio (`--service-host`) | Red (`--service-network`) |
+|---|---|---|
+| Hace | Captura, codificación, entrada, portapapeles y rótulo | Señalización, contraseña y WebRTC |
+| Identidad | Sistema, en la sesión de la consola | `LocalService` sin privilegios, integridad baja, sin procesos hijos |
+| Configuración | La lee del archivo protegido | Se la pasa el otro proceso |
+
+- **El corte está después del codificador:** solo cruzan vídeo comprimido y
+  órdenes, por dos tuberías anónimas que solo tienen ellos. Un frame sin
+  comprimir por proceso habría tocado la ruta crítica de rendimiento.
+- **El proceso del escritorio desconfía del otro:** mensajes con longitud
+  máxima, y termina ante uno mal formado. Qué pantalla, códec y portapapeles
+  se comparten lo decide su propia configuración.
+- **El rótulo y «Terminar» están en el lado del escritorio:** el de red no
+  puede ocultarlos, y al terminar la captura se corta sin esperarlo.
+- **Se quitan los privilegios de `LocalService`** porque uno de ellos, el de
+  suplantación, es un camino conocido hacia la cuenta de sistema.
+- **Al arrancar, el proceso de red se comprueba a sí mismo** y se niega a
+  funcionar si tiene más poder del previsto.
+- En el motor, `vv_engine::desktop` es lo que una sesión necesita de la máquina
+  y `vv_engine::split` lo sirve desde otro proceso. Sin servicio, todo sigue en
+  un solo proceso.
+
+**Qué no protege:** quien tome el proceso de red puede ver la pantalla y
+teclear mientras dure, incluso responder a un UAC, porque ese es su trabajo; y
+conoce la contraseña de acceso. Lo que pierde es el acceso directo al sistema,
+y todo lo que haga se ve en pantalla con el rótulo puesto.
+
+Comprobado en la VM: identidad y límites del proceso de red; vídeo,
+portapapeles, UAC, «Terminar» y desinstalación por el canal. Matando
+cualquiera de los dos, el viewer recupera la sesión solo en unos 3 s. El inicio
+de sesión y el arranque con el equipo se probaron antes de separar. Al
+desinstalar, el viewer no recibió la despedida y trató de reconectar;
+corregido y cubierto por el escenario `split` del e2e, sin repetir en Windows.
 
 ## Alternativas descartadas como solución
 - **Ejecutar el agente «como administrador»:** permite controlar ventanas

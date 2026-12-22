@@ -107,11 +107,14 @@ async fn session(test: SelfTest) -> Result<Outcome> {
         signaling_url: relay.url.clone(),
         device_id: Some(device_id.clone()),
         transport: local.clone(),
-        encoder: test.encoder,
-        display: test.display,
         consent: ConsentPolicy::Unattended { password: password.clone() },
-        video: test.video,
-        clipboard: None,
+        desktop: crate::desktop::local(crate::desktop::Options {
+            display: test.display,
+            encoder: test.encoder,
+            video: test.video,
+            clipboard: None,
+        }),
+        shares_clipboard: false,
     };
     let _agent = AbortOnDrop(tokio::spawn(run_agent(agent_config, Arc::new(NoPrompt), move |e| {
         let _ = agent_events_tx.send(e);

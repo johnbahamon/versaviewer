@@ -41,6 +41,7 @@ signaling-restart:fast:the agent re-registers after a server restart; a running 
 reconnect-crash:fast:the viewer comes back by itself after the agent dies and restarts
 assisted:fast:a session that needed consent is not restarted by itself
 consent-withdrawn:fast:a consent question nobody waits for goes away; a late yes lets nobody in
+split:fast:desktop and network kept apart as the Windows service does; two sessions in a row
 goodbye:fast:closing the agent ends the viewer session for good
 self-test:fast:vv-agent --self-test passes and writes its report
 signaling-frozen:slow:the agent notices a server that stops answering, and recovers
@@ -351,6 +352,26 @@ scenario_assisted() {
     wait_viewer 20
     check "the viewer ended when the session dropped (exit code $VIEWER_CODE)" \
         contains "$DIR/viewer.out" 'session ended early'
+    check "the viewer did not try to reconnect" lacks "$DIR/viewer.out" '^reconnecting'
+}
+
+# The pipes between the two processes of the Windows service, within one.
+scenario_split() {
+    start_signaling
+    AGENT_FLAGS='--no-clipboard --split' start_agent
+    run_viewer first 4
+    expect_session first
+    run_viewer second 3
+    expect_session second
+    # Closing goes the way the service does it: through the desktop's side.
+    VV_SMOKE_RECONNECT=120 start_viewer viewer 30
+    check "connected" connected viewer
+    sleep 2
+    kill -INT "$AGENT"
+    check "the agent exited within 5 s of the interrupt" wait_until 5 gone "$AGENT"
+    wait_viewer 10
+    check "the viewer was told the remote side ended the session" \
+        contains "$DIR/viewer.out" 'sesión finalizada por el equipo remoto'
     check "the viewer did not try to reconnect" lacks "$DIR/viewer.out" '^reconnecting'
 }
 

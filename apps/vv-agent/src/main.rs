@@ -14,7 +14,7 @@ use consent::LocalConsent;
 use std::sync::Arc;
 use vv_engine::agent::{AgentConfig, AgentEvent, ConsentPolicy};
 use vv_engine::credentials::format_device_id;
-use vv_engine::{EncoderSettings, TransportConfig};
+use vv_engine::{EncoderSettings, TransportConfig, desktop, split};
 
 /// Default log filter. ICE probes every local interface, so virtual adapters
 /// (VirtualBox, WSL/Hyper-V, VMware...) produce "network unreachable" send
@@ -27,7 +27,7 @@ const DEFAULT_LOG_FILTER: &str =
 #[command(name = "vv-agent", version, about = "VersaViewer agent: share this screen for remote assistance")]
 struct Cli {
     /// Signaling server URL, e.g. ws://192.168.1.20:8080
-    #[arg(short, long, env = "VV_SERVER", required_unless_present_any = ["probe", "list_displays", "self_test", "uninstall_service", "service_run", "service_worker"])]
+    #[arg(short, long, env = "VV_SERVER", required_unless_present_any = ["probe", "list_displays", "self_test", "uninstall_service", "service_run", "service_host", "service_network"])]
     server: Option<String>,
     /// Fixed 9-digit device ID (random if omitted).
     #[arg(long, env = "VV_DEVICE_ID")]
@@ -82,6 +82,10 @@ struct Cli {
     /// Do not share the clipboard (text copied during a session) with the viewer.
     #[arg(long)]
     no_clipboard: bool,
+    /// Testing: keep the desktop and the network apart as the service does,
+    /// within this process.
+    #[arg(long, hide = true)]
+    split: bool,
     /// Windows, as administrator: install the agent as a service that runs
     /// with these same options from startup on, sign-in screen and elevation
     /// prompts included. Needs --id and an unattended password.
@@ -93,12 +97,19 @@ struct Cli {
     /// How Windows starts the service.
     #[arg(long, hide = true)]
     service_run: bool,
-    /// How the service starts the agent: the event that tells it to stop...
-    #[arg(long, hide = true, requires = "service_parent")]
-    service_worker: Option<String>,
-    /// ...and the process ID of the service.
+    /// How the service starts the process that works on the desktop: the
+    /// event that tells it to stop...
+    #[arg(long, hide = true, requires_all = ["service_parent", "service_pipes"])]
+    service_host: Option<String>,
+    /// ...the process ID of the service...
     #[arg(long, hide = true)]
     service_parent: Option<u32>,
+    /// ...and the two handles there to talk to the network process.
+    #[arg(long, hide = true, value_delimiter = ',')]
+    service_pipes: Vec<usize>,
+    /// How the service starts the process that talks to the network.
+    #[arg(long, hide = true)]
+    service_network: bool,
 }
 
 /// The options to install the service with: the ones on the command line,
@@ -197,7 +208,30 @@ fn print_event(event: AgentEvent, unattended: bool) {
     }
 }
 
+/// This machine's desktop, shared as the options say.
+fn local_desktop(cli: &Cli) -> desktop::Source {
+    desktop::local(desktop::Options {
+        display: cli.display,
+        encoder: EncoderSettings {
+            bitrate_bps: cli.bitrate * 1000,
+            max_fps: cli.fps,
+            max_width: cli.max_width,
+            max_height: cli.max_height,
+            ..Default::default()
+        },
+        video: vv_engine::agent::VideoOptions { gpu: !cli.no_gpu, encoder: cli.encoder },
+        clipboard: (!cli.no_clipboard).then(vv_engine::system_clipboard),
+    })
+}
+
 fn main() -> Result<()> {
+    // What the service starts has no console to show a wrong option on.
+    #[cfg(windows)]
+    if std::env::args().any(|a| a.starts_with("--service-"))
+        && let Err(e) = Cli::try_parse()
+    {
+        service::note(&format!("cannot start: {e}"));
+    }
     vv_engine::agent::platform_init();
     let cli = Cli::parse();
     if cli.install_service || cli.uninstall_service || cli.service_run {
@@ -212,24 +246,49 @@ fn main() -> Result<()> {
         #[cfg(not(windows))]
         anyhow::bail!("el servicio solo existe en Windows");
     }
+    #[cfg(windows)]
+    if let (Some(stop), Some(parent), &[input, output]) =
+        (&cli.service_host, cli.service_parent, cli.service_pipes.as_slice())
+    {
+        tracing_subscriber::fmt()
+            .with_env_filter(log_filter())
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(service::open_log("agent.log")?))
+            .init();
+        let result = service::host(stop, parent, (input, output), |args| Ok(local_desktop(&parse_args(args)?)));
+        if let Err(e) = &result {
+            service::note(&format!("desktop process: {e:#}"));
+        }
+        // Threads of the last session may still be winding down.
+        std::process::exit(if result.is_ok() { 0 } else { 1 });
+    }
     run(cli)
+}
+
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| DEFAULT_LOG_FILTER.into())
+}
+
+/// The options the service was installed with.
+#[cfg(windows)]
+fn parse_args(args: &[String]) -> Result<Cli> {
+    Ok(Cli::try_parse_from(std::iter::once("vv-agent").chain(args.iter().map(String::as_str)))?)
 }
 
 #[tokio::main]
 async fn run(cli: Cli) -> Result<()> {
-    // Started by the service: the options are the ones it was installed with.
+    // Started by the service without rights over the desktop: the process
+    // that has them serves it, and also says what this one is to do.
     #[cfg(windows)]
-    let (cli, worker) = match (cli.service_worker, cli.service_parent) {
-        (Some(stop), Some(parent)) => {
-            let args = std::iter::once("vv-agent".to_owned()).chain(service::worker_args()?);
-            (Cli::try_parse_from(args)?, Some((stop, parent)))
-        }
-        (service_worker, service_parent) => (Cli { service_worker, service_parent, ..cli }, None),
+    let (cli, remote) = if cli.service_network {
+        let (input, output) = service::network_pipes()?;
+        let remote = split::connect(input, output)?;
+        (parse_args(&remote.args)?, Some(remote))
+    } else {
+        (cli, None)
     };
-    let log_filter = || {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| DEFAULT_LOG_FILTER.into())
-    };
+    #[cfg(not(windows))]
+    let remote: Option<split::Remote> = None;
 
     if cli.self_test {
         let report = selftest::Report::create()?;
@@ -257,17 +316,20 @@ async fn run(cli: Cli) -> Result<()> {
         std::process::exit(if passed { 0 } else { 1 });
     }
 
-    #[cfg(windows)]
-    let to_file = worker.is_some();
-    #[cfg(not(windows))]
-    let to_file = false;
-    if to_file {
-        #[cfg(windows)]
+    if remote.is_some() {
         tracing_subscriber::fmt()
             .with_env_filter(log_filter())
             .with_ansi(false)
-            .with_writer(std::sync::Mutex::new(service::worker_log()?))
+            .with_writer(std::io::stderr)
             .init();
+        #[cfg(windows)]
+        match service::check_powerless() {
+            Ok(limits) => eprintln!("network process: {limits}"),
+            Err(e) => {
+                eprintln!("network process: {e:#}");
+                return Err(e);
+            }
+        }
     } else {
         tracing_subscriber::fmt().with_env_filter(log_filter()).init();
     }
@@ -297,6 +359,26 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     let unattended = cli.unattended_password.is_some();
+    let shares_clipboard = !cli.no_clipboard;
+    let mut desktop = local_desktop(&cli);
+    let mut dismissed = None;
+    if let Some(remote) = remote {
+        desktop = remote.desktop;
+        dismissed = Some(remote.shutdown);
+    } else if cli.split {
+        let (host_in, remote_out) = std::io::pipe()?;
+        let (remote_in, host_out) = std::io::pipe()?;
+        let host = Arc::new(split::Host::new(host_out, &[])?);
+        let closing = host.clone();
+        tokio::spawn(async move {
+            exit_requested().await;
+            closing.shutdown();
+        });
+        std::thread::spawn(move || host.serve(host_in, desktop, |_| {}));
+        let remote = split::connect(remote_in, remote_out)?;
+        desktop = remote.desktop;
+        dismissed = Some(remote.shutdown);
+    }
     let config = AgentConfig {
         signaling_url: cli.server.expect("--server is required"),
         device_id: cli.id,
@@ -307,16 +389,8 @@ async fn run(cli: Cli) -> Result<()> {
             cli.turn_pass,
             cli.relay_only,
         ),
-        encoder: EncoderSettings {
-            bitrate_bps: cli.bitrate * 1000,
-            max_fps: cli.fps,
-            max_width: cli.max_width,
-            max_height: cli.max_height,
-            ..Default::default()
-        },
-        display: cli.display,
-        video: vv_engine::agent::VideoOptions { gpu: !cli.no_gpu, encoder: cli.encoder },
-        clipboard: (!cli.no_clipboard).then(vv_engine::system_clipboard),
+        desktop,
+        shares_clipboard,
         consent: match cli.unattended_password {
             Some(password) => ConsentPolicy::Unattended { password },
             None => ConsentPolicy::Prompt,
@@ -329,36 +403,17 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     let closing = async {
-        #[cfg(windows)]
-        match worker {
-            Some((stop, parent)) => service::worker_stop(stop, parent).await,
+        match dismissed {
+            // An error means that the process it depends on is gone.
+            Some(dismissed) => drop(dismissed.await),
             None => exit_requested().await,
         }
-        #[cfg(not(windows))]
-        exit_requested().await;
         println!("\n  Cerrando el agente...");
     };
     vv_engine::agent::run_agent_until(
         config,
         Arc::new(LocalConsent),
-        {
-            #[cfg(windows)]
-            let banner = std::sync::Mutex::new(None);
-            move |e| {
-                #[cfg(windows)]
-                if to_file {
-                    match &e {
-                        AgentEvent::SessionStarted { ender, .. } => {
-                            let ender = ender.clone();
-                            *banner.lock().unwrap() = Some(indicator::Banner::show(move || ender.end()));
-                        }
-                        AgentEvent::SessionEnded { .. } => *banner.lock().unwrap() = None,
-                        _ => {}
-                    }
-                }
-                print_event(e, unattended);
-            }
-        },
+        move |e| print_event(e, unattended),
         closing,
     )
     .await?;
@@ -406,5 +461,20 @@ async fn exit_requested() {
         _ = interrupt.recv() => {}
         _ = terminate.recv() => {}
         _ = hangup.recv() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The command line `service::Worker` builds.
+    #[test]
+    fn the_desktop_process_understands_what_the_service_tells_it() {
+        let line = "vv-agent --service-host Global\\Stop-1-0 --service-parent 12 --service-pipes 340,356";
+        let cli = Cli::try_parse_from(line.split(' ')).unwrap();
+        assert_eq!(cli.service_host.as_deref(), Some("Global\\Stop-1-0"));
+        assert_eq!((cli.service_parent, cli.service_pipes), (Some(12), vec![340, 356]));
+        assert!(Cli::try_parse_from(["vv-agent", "--service-network"]).unwrap().service_network);
     }
 }
